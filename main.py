@@ -111,7 +111,8 @@ THREAD_TO_TF = {
 }
 TF_LABEL = {"30": "30м", "60": "1ч", "120": "2ч", "240": "4ч", "720": "12ч", "D": "1д", "15": "15м",
             "CF": "совпадение 1ч", "CF15": "совпадение 15м", "CF240": "совпадение 4ч", "CF720": "совпадение 12ч",
-            "SV15": "связка 15м", "SV60": "связка 1ч", "SV240": "связка 4ч", "SV720": "связка 12ч"}
+            "SV15": "связка 15м", "SV60": "связка 1ч", "SV240": "связка 4ч", "SV720": "связка 12ч",
+            "ST15": "Strike 15м", "ST60": "Strike 1ч", "ST720": "Strike 12ч"}
 
 # ═══════════════════════════════════════════════
 # СИГНАЛЬНЫЕ ТЕМЫ UT BOT (30м / 1ч / 2ч / 4ч)
@@ -121,8 +122,9 @@ TF_LABEL = {"30": "30м", "60": "1ч", "120": "2ч", "240": "4ч", "720": "12ч"
 SIGNAL_TOPICS_FILE = "signal_topics.json"
 # 20.11.2026: ушли с 15 мин и 1 часа на 4 часа и 12 часов — на младших ТФ было слишком
 # много шума (≈29 сигналов в день против ≈13 в месяц на старших).
-SIGNAL_TOPIC_NAMES = [("SV240", "связка 4 часа"), ("SV720", "связка 12 часов"),
-                      ("240", "сигналы 4 часа"), ("720", "сигналы 12 часов")]
+# 07.12.2026: алерты переведены на Falcon Strike (src="ST") — 15м / 1ч / 12ч, у каждого ТФ своя тема.
+# Старые темы связки/совпадения (5144–5147) удаляются через /delete_topics.
+SIGNAL_TOPIC_NAMES = [("ST15", "Strike 15 мин"), ("ST60", "Strike 1 час"), ("ST720", "Strike 12 часов")]
 OLD_SIGNAL_THREADS = [THREAD_1H, THREAD_4H, THREAD_12H, THREAD_1D]   # старые темы — на удаление
 
 def apply_signal_topics():
@@ -142,7 +144,8 @@ apply_signal_topics()
 # источников (UT Bot, отбои индикатора) в чат не идут, но по-прежнему пишутся в журнал
 # сделок под своим таймфреймом. Решение 10.11.2026 по итогам тестов на истории:
 # публикуем только "CF" — полное совпадение UT Bot + SMA10 + EMA50 + MACD на 1ч.
-PUBLISH_SRC = {"CF", "SV"}   # CF — совпадение (UT+SMA10+EMA50+MACD), SV — связка (отбой+UT+MACD+RSI)
+# 07.12.2026: публикуем только Falcon Strike. Алерты CF/SV в TradingView удалены.
+PUBLISH_SRC = {"ST"}   # ST — Falcon Strike (смена тренда канала, настройка «Средне»)
 CF_JOURNAL_TF = "CF"     # ключ журнала для сигналов совпадения 1ч (отдельно от UT Bot 1ч)
 
 def cf_journal_tf(tf):
@@ -859,6 +862,9 @@ def process_buffer():
         # Сигналы связки идут в свою тему ("SV" + ТФ), чтобы не смешиваться с сигналами совпадения
         if signal_src(s) == "SV" and not is_market_ticker(s_ticker):
             tid = TF_TO_THREAD.get("SV" + s_tf)
+        # Сигналы Falcon Strike — в тему "ST" + ТФ (нет темы -> General)
+        if signal_src(s) == "ST" and not is_market_ticker(s_ticker):
+            tid = TF_TO_THREAD.get("ST" + s_tf)
         # Крипто-сигнал не из PUBLISH_SRC: только в журнал, без сообщения в чат
         if not is_market_ticker(s_ticker) and signal_src(s) not in PUBLISH_SRC:
             try:
@@ -908,18 +914,23 @@ def send_signal_group(signals, thread_id):
         src_txt = ""
         is_cf = signal_src(s) == "CF"
         is_sv = signal_src(s) == "SV"
+        is_st = signal_src(s) == "ST"
         if signal_src(s) in ("UT", "UTBOT", "UT_BOT"):
             src_txt = "  · UT Bot " + TF_LABEL.get(sig_tf, sig_tf)
         elif is_cf:
             src_txt = "  · Совпадение " + TF_LABEL.get(sig_tf, sig_tf)
         elif is_sv:
             src_txt = "  · Связка " + TF_LABEL.get(sig_tf, sig_tf)
+        elif is_st:
+            src_txt = "  · Falcon Strike " + TF_LABEL.get(sig_tf, sig_tf)
         signals_header += emoji + " <b>" + sig_text + " - " + ticker + "</b>  $" + str(price) + src_txt + "\n"
         if is_cf:
             signals_header += ("UT Bot + SMA10 + EMA50 + MACD в одну сторону.\n"
                                "Держать до совпадения в обратную сторону; противоположная позиция закрывается.\n")
         if is_sv:
             signals_header += "Отбой от канала + UT Bot + MACD + разворот RSI.\n"
+        if is_st:
+            signals_header += "Falcon Strike: смена тренда канала (свеча закрыта).\n"
 
         # USDT.D — инверсный индикатор: рост доминации стейблов = давление на крипту
         if "USDT.D" in ticker.upper():
@@ -942,7 +953,9 @@ def send_signal_group(signals, thread_id):
                 pass
 
         # Пишут в trades.json (для /stats24h, /statsweek, /statsmonth) — в чат не выводится
-        journal_tf = cf_journal_tf(sig_tf) if is_cf else ("SV" + sig_tf if is_sv else sig_tf)
+        journal_tf = (cf_journal_tf(sig_tf) if is_cf else
+                      "SV" + sig_tf if is_sv else
+                      "ST" + sig_tf if is_st else sig_tf)
         process_trade_signal(ticker, sig, price, journal_tf)
         process_return_signal(ticker, sig, price, journal_tf)
 
