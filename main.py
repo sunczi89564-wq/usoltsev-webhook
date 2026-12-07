@@ -2216,17 +2216,29 @@ def build_btc_metrics():
     }
 
 # ----- Новостной фон для анализа BTC -----
+# У каждого источника — основной адрес ленты и запасные: берётся первый, что отдал новости
 NEWS_CRYPTO_SOURCES = [
-    ("CoinDesk",         "https://www.coindesk.com/arc/outboundfeeds/rss/"),
-    ("Cointelegraph",    "https://cointelegraph.com/rss"),
-    ("Decrypt",          "https://decrypt.co/feed"),
-    ("The Block",        "https://www.theblock.co/rss.xml"),
-    ("Bitcoin Magazine", "https://bitcoinmagazine.com/feed"),
+    ("CoinDesk",         ["https://www.coindesk.com/arc/outboundfeeds/rss/",
+                          "https://www.coindesk.com/arc/outboundfeeds/rss/?outputType=xml",
+                          "https://feeds.feedburner.com/CoinDesk"]),
+    ("Cointelegraph",    ["https://cointelegraph.com/rss"]),
+    ("Decrypt",          ["https://decrypt.co/feed"]),
+    ("The Block",        ["https://www.theblock.co/rss.xml"]),
+    ("Bitcoin Magazine", ["https://bitcoinmagazine.com/.rss/full/",
+                          "https://bitcoinmagazine.com/feed"]),
 ]
 NEWS_MACRO_SOURCES = [
-    ("CNBC",          "https://www.cnbc.com/id/20910258/device/rss/rss.html"),
-    ("Yahoo Finance", "https://finance.yahoo.com/news/rssindex"),
+    ("CNBC",          ["https://www.cnbc.com/id/20910258/device/rss/rss.html",
+                       "https://www.cnbc.com/id/100003114/device/rss/rss.html"]),
+    ("Yahoo Finance", ["https://finance.yahoo.com/news/rssindex",
+                       "https://feeds.finance.yahoo.com/rss/2.0/headline?s=%5EGSPC,%5EIXIC,BTC-USD&region=US&lang=en-US"]),
+    ("MarketWatch",   ["https://feeds.content.dowjones.io/public/rss/mw_topstories",
+                       "https://feeds.marketwatch.com/marketwatch/topstories/"]),
 ]
+NEWS_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36",
+    "Accept": "application/rss+xml, application/atom+xml, application/xml, text/xml;q=0.9, */*;q=0.8",
+}
 NEWS_MAX_AGE_H   = 24
 NEWS_MAX_CRYPTO  = 20
 NEWS_MAX_MACRO   = 8
@@ -2261,11 +2273,17 @@ def _parse_feed_date(text):
         return None
 
 def fetch_feed_items(name, url, per_source=NEWS_PER_SOURCE):
-    """Свежие материалы одной RSS/Atom-ленты: [{src, title, summary, dt}]."""
+    """Материалы одной RSS/Atom-ленты: ([{src, title, summary, dt}], ошибка или None)."""
     out = []
     try:
-        r = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=8)
-        root = ET.fromstring(r.content)
+        r = requests.get(url, headers=NEWS_HEADERS, timeout=10)
+        if r.status_code != 200:
+            return [], "HTTP " + str(r.status_code)
+        body = r.content.lstrip(b"\xef\xbb\xbf \t\r\n")
+        try:
+            root = ET.fromstring(body)
+        except Exception as e:
+            return [], "не XML (" + type(e).__name__ + "): " + body[:60].decode("utf-8", "replace")
         items = root.findall(".//item")
         atom = False
         if not items:
@@ -2293,16 +2311,21 @@ def fetch_feed_items(name, url, per_source=NEWS_PER_SOURCE):
             out.append({"src": name, "title": title[:160], "summary": summary, "dt": dt})
             if len(out) >= per_source:
                 break
-    except:
-        pass
-    return out
+    except Exception as e:
+        return out, type(e).__name__ + ": " + str(e)[:120]
+    return out, (None if out else "лента пустая")
 
 def _collect_news(sources, max_items):
     now = datetime.now(timezone.utc)
     items, per_src = [], {}
-    for name, url in sources:
-        got = fetch_feed_items(name, url)
-        per_src[name] = len(got)
+    for name, urls in sources:
+        got, errs = [], []
+        for url in urls:
+            got, err = fetch_feed_items(name, url)
+            if got:
+                break
+            errs.append(url.split("/")[2] + ": " + str(err))
+        per_src[name] = len(got) if got else "0 — " + "; ".join(errs)
         items.extend(got)
     fresh, seen = [], set()
     for it in items:
