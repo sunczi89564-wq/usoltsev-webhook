@@ -122,7 +122,7 @@ TF_LABEL = {"30": "30м", "60": "1ч", "120": "2ч", "240": "4ч", "720": "12ч"
 SIGNAL_TOPICS_FILE = "signal_topics.json"
 # 20.11.2026: ушли с 15 мин и 1 часа на 4 часа и 12 часов — на младших ТФ было слишком
 # много шума (≈29 сигналов в день против ≈13 в месяц на старших).
-# 07.12.2026: алерты переведены на Falcon Strike (src="ST") — 15м / 1ч / 12ч, у каждого ТФ своя тема.
+# 07.12.2026: алерты переведены на Strike (src="ST") — 15м / 1ч / 12ч, у каждого ТФ своя тема.
 # Старые темы связки/совпадения (5144–5147) удаляются через /delete_topics.
 SIGNAL_TOPIC_NAMES = [("ST15", "Strike 15 мин"), ("ST60", "Strike 1 час"), ("ST720", "Strike 12 часов")]
 OLD_SIGNAL_THREADS = [THREAD_1H, THREAD_4H, THREAD_12H, THREAD_1D]   # старые темы — на удаление
@@ -144,8 +144,8 @@ apply_signal_topics()
 # источников (UT Bot, отбои индикатора) в чат не идут, но по-прежнему пишутся в журнал
 # сделок под своим таймфреймом. Решение 10.11.2026 по итогам тестов на истории:
 # публикуем только "CF" — полное совпадение UT Bot + SMA10 + EMA50 + MACD на 1ч.
-# 07.12.2026: публикуем только Falcon Strike. Алерты CF/SV в TradingView удалены.
-PUBLISH_SRC = {"ST"}   # ST — Falcon Strike (смена тренда канала, настройка «Средне»)
+# 07.12.2026: публикуем только Strike. Алерты CF/SV в TradingView удалены.
+PUBLISH_SRC = {"ST"}   # ST — Strike (смена тренда канала, настройка «Средне»)
 CF_JOURNAL_TF = "CF"     # ключ журнала для сигналов совпадения 1ч (отдельно от UT Bot 1ч)
 
 def cf_journal_tf(tf):
@@ -862,7 +862,7 @@ def process_buffer():
         # Сигналы связки идут в свою тему ("SV" + ТФ), чтобы не смешиваться с сигналами совпадения
         if signal_src(s) == "SV" and not is_market_ticker(s_ticker):
             tid = TF_TO_THREAD.get("SV" + s_tf)
-        # Сигналы Falcon Strike — в тему "ST" + ТФ (нет темы -> General)
+        # Сигналы Strike — в тему "ST" + ТФ (нет темы -> General)
         if signal_src(s) == "ST" and not is_market_ticker(s_ticker):
             tid = TF_TO_THREAD.get("ST" + s_tf)
         # Крипто-сигнал не из PUBLISH_SRC: только в журнал, без сообщения в чат
@@ -922,7 +922,7 @@ def send_signal_group(signals, thread_id):
         elif is_sv:
             src_txt = "  · Связка " + TF_LABEL.get(sig_tf, sig_tf)
         elif is_st:
-            src_txt = "  · Falcon Strike " + TF_LABEL.get(sig_tf, sig_tf)
+            src_txt = "  · Strike " + TF_LABEL.get(sig_tf, sig_tf)
         signals_header += emoji + " <b>" + sig_text + " - " + ticker + "</b>  $" + str(price) + src_txt + "\n"
         if is_cf:
             signals_header += ("UT Bot + SMA10 + EMA50 + MACD в одну сторону.\n"
@@ -930,7 +930,7 @@ def send_signal_group(signals, thread_id):
         if is_sv:
             signals_header += "Отбой от канала + UT Bot + MACD + разворот RSI.\n"
         if is_st:
-            signals_header += "Falcon Strike: смена тренда канала (свеча закрыта).\n"
+            signals_header += "Strike: смена тренда канала (свеча закрыта).\n"
 
         # USDT.D — инверсный индикатор: рост доминации стейблов = давление на крипту
         if "USDT.D" in ticker.upper():
