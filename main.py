@@ -780,6 +780,32 @@ def get_news():
 # ═══════════════════════════════════════════════
 # ОТПРАВКА В TELEGRAM
 # ═══════════════════════════════════════════════
+def send_telegram_long(text, thread_id=None, limit=3900):
+    """Длинный текст — несколькими сообщениями, режем по пустым строкам (HTML-теги внутри
+    абзацев не рвутся). Лимит Telegram — 4096 символов."""
+    if len(text) <= limit:
+        return send_telegram(text, thread_id)
+    parts, cur = [], ""
+    for block in text.split("\n\n"):
+        cand = (cur + "\n\n" + block) if cur else block
+        if len(cand) <= limit:
+            cur = cand
+            continue
+        if cur:
+            parts.append(cur)
+        while len(block) > limit:
+            cut = block.rfind("\n", 0, limit)
+            cut = cut if cut > 0 else limit
+            parts.append(block[:cut])
+            block = block[cut:].lstrip("\n")
+        cur = block
+    if cur:
+        parts.append(cur)
+    ok = True
+    for part in parts:
+        ok = send_telegram(part, thread_id) and ok
+    return ok
+
 def send_telegram(text, thread_id=None):
     """Отправка сообщения в группу. Возвращает True/False.
 
@@ -2189,6 +2215,137 @@ def build_btc_metrics():
         "rows_1d_tail": rows_1d[-30:],   # последний месяц дневных баров
     }
 
+# ----- Новостной фон для анализа BTC -----
+NEWS_CRYPTO_SOURCES = [
+    ("CoinDesk",         "https://www.coindesk.com/arc/outboundfeeds/rss/"),
+    ("Cointelegraph",    "https://cointelegraph.com/rss"),
+    ("Decrypt",          "https://decrypt.co/feed"),
+    ("The Block",        "https://www.theblock.co/rss.xml"),
+    ("Bitcoin Magazine", "https://bitcoinmagazine.com/feed"),
+]
+NEWS_MACRO_SOURCES = [
+    ("CNBC",          "https://www.cnbc.com/id/20910258/device/rss/rss.html"),
+    ("Yahoo Finance", "https://finance.yahoo.com/news/rssindex"),
+]
+NEWS_MAX_AGE_H   = 24
+NEWS_MAX_CRYPTO  = 20
+NEWS_MAX_MACRO   = 8
+NEWS_PER_SOURCE  = 8
+
+def _strip_html(text):
+    text = re.sub(r"<[^>]+>", " ", text or "")
+    text = (text.replace("&nbsp;", " ").replace("&amp;", "&").replace("&quot;", '"')
+                .replace("&#39;", "'").replace("&#8217;", "'").replace("&lt;", "<").replace("&gt;", ">"))
+    return re.sub(r"\s+", " ", text).strip()
+
+def _parse_feed_date(text):
+    """RSS pubDate (RFC 822) или Atom (ISO 8601) -> datetime UTC или None."""
+    if not text:
+        return None
+    text = text.strip()
+    try:
+        from email.utils import parsedate_to_datetime
+        dt = parsedate_to_datetime(text)
+        if dt is not None:
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt.astimezone(timezone.utc)
+    except:
+        pass
+    try:
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except:
+        return None
+
+def fetch_feed_items(name, url, per_source=NEWS_PER_SOURCE):
+    """Свежие материалы одной RSS/Atom-ленты: [{src, title, summary, dt}]."""
+    out = []
+    try:
+        r = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=8)
+        root = ET.fromstring(r.content)
+        items = root.findall(".//item")
+        atom = False
+        if not items:
+            items = root.findall(".//{http://www.w3.org/2005/Atom}entry")
+            atom = True
+        for it in items[:per_source * 2]:
+            if atom:
+                ns = "{http://www.w3.org/2005/Atom}"
+                title = it.findtext(ns + "title") or ""
+                summary = it.findtext(ns + "summary") or it.findtext(ns + "content") or ""
+                dt = _parse_feed_date(it.findtext(ns + "published") or it.findtext(ns + "updated"))
+            else:
+                title = it.findtext("title") or ""
+                summary = it.findtext("description") or ""
+                dt = _parse_feed_date(it.findtext("pubDate")
+                                      or it.findtext("{http://purl.org/dc/elements/1.1/}date"))
+            title = _strip_html(title)
+            if not title:
+                continue
+            summary = _strip_html(summary)
+            if summary.lower().startswith(title.lower()[:40]):
+                summary = summary[len(title):].strip(" .-–—:")
+            if len(summary) > 240:
+                summary = summary[:240].rsplit(" ", 1)[0] + "…"
+            out.append({"src": name, "title": title[:160], "summary": summary, "dt": dt})
+            if len(out) >= per_source:
+                break
+    except:
+        pass
+    return out
+
+def _collect_news(sources, max_items):
+    now = datetime.now(timezone.utc)
+    items, per_src = [], {}
+    for name, url in sources:
+        got = fetch_feed_items(name, url)
+        per_src[name] = len(got)
+        items.extend(got)
+    fresh, seen = [], set()
+    for it in items:
+        if it["dt"] is not None and (now - it["dt"]).total_seconds() > NEWS_MAX_AGE_H * 3600:
+            continue
+        key = re.sub(r"[^a-z0-9]", "", it["title"].lower())[:50]
+        if key in seen:
+            continue
+        seen.add(key)
+        fresh.append(it)
+    # свежие сверху, без даты — в конец
+    fresh.sort(key=lambda x: x["dt"] or datetime(1970, 1, 1, tzinfo=timezone.utc), reverse=True)
+    lines = []
+    for it in fresh[:max_items]:
+        if it["dt"] is not None:
+            age_h = (now - it["dt"]).total_seconds() / 3600
+            age = "<1ч назад" if age_h < 1 else "{:.0f}ч назад".format(age_h)
+        else:
+            age = "время н/д"
+        ln = "[" + age + ", " + it["src"] + "] " + it["title"]
+        if it["summary"]:
+            ln += " — " + it["summary"]
+        lines.append(ln)
+    return lines, per_src
+
+def get_fear_greed_line():
+    """Индекс страха и жадности: сегодня и неделю назад."""
+    try:
+        d = requests.get("https://api.alternative.me/fng/?limit=8", timeout=6).json()["data"]
+        line = "Индекс страха и жадности: " + d[0]["value"] + " (" + d[0]["value_classification"] + ")"
+        if len(d) >= 8:
+            line += ", неделю назад " + d[7]["value"] + " (" + d[7]["value_classification"] + ")"
+        return line
+    except:
+        return None
+
+def get_btc_news_context():
+    """Всё для новостного блока анализа: крипто- и макроновости за 24ч + индекс страха/жадности."""
+    crypto, src_c = _collect_news(NEWS_CRYPTO_SOURCES, NEWS_MAX_CRYPTO)
+    macro, src_m = _collect_news(NEWS_MACRO_SOURCES, NEWS_MAX_MACRO)
+    src_c.update(src_m)
+    return {"crypto": crypto, "macro": macro, "fng": get_fear_greed_line(), "sources": src_c}
+
 def get_crypto_news_headlines():
     """Переиспользует те же RSS-источники, что и daily_report, но берёт чуть больше
     заголовков специально для BTC-анализа (до 6 вместо 3)."""
@@ -2274,12 +2431,19 @@ def build_btc_analysis_prompt(metrics, news, whale_summary, volume_summary,
         "календаря впереди. Отдельной фразой скажи, ПОДДЕРЖИВАЕТ этот фон основной "
         "сценарий или ПРОТИВОРЕЧИТ ему. Если макроданные помечены как устаревшие "
         "(рынок закрыт) — скажи об этом и не делай из них сильных выводов.\n"
-        "5) Блок 'Сессия:' — 2-3 предложения: какая торговая сессия открывается, что сделала "
+        "5) Блок 'Новостной фон:' — 2-3 предложения: главные темы новостей за сутки (по блоку "
+        "НОВОСТИ ниже), бычьи они для BTC или медвежьи, отыграла ли их уже цена, и индекс страха "
+        "и жадности. Новость может изменить основной сценарий, только если это сильный повод: "
+        "потоки в ETF, решения и риторика ФРС, регуляторы и законы, взломы бирж, банкротства, "
+        "крупные ликвидации, действия крупных держателей. Обычный шум и мнения аналитиков "
+        "не перевешивают тренд. Если сильных новостей нет — так и скажи одной фразой.\n"
+        "6) Блок 'Сессия:' — 2-3 предложения: какая торговая сессия открывается, что сделала "
         "предыдущая (направление, размах), какие уровни от неё остались (максимум и минимум, "
         "границы азиатского диапазона), какого размаха ждать от предстоящей сессии по статистике. "
         "Не выводи направление предстоящей сессии из направления предыдущей — статистически "
         "связи нет; используй сессии для оценки уровней и ожидаемого размаха движения.\n"
-        "6) Блок 'Суть дня:' — 2-3 предложения итогового вывода и на что смотреть.\n\n"
+        "7) Блок 'Суть дня:' — 2-3 предложения итогового вывода и на что смотреть, "
+        "с учётом и техники, и новостного фона.\n\n"
         "Как читать макро: рост доходности US10Y и DXY — давление на рисковые активы и BTC; "
         "резкое падение USDJPY (укрепление иены) — риск сворачивания кэрри-трейда и распродаж; "
         "рост золота при падающем DXY — уход от доллара, для BTC скорее плюс; рост VIX — уход "
@@ -2355,12 +2519,30 @@ def build_btc_analysis_prompt(metrics, news, whale_summary, volume_summary,
             lines.append("Средний дневной размах (ATR14 дневки): " + "{:.2f}".format(t["atr_d_pct"]) + "% от цены")
 
     lines.append("")
-    lines.append("СВЕЖИЕ НОВОСТИ (для оценки фона, не для технических расчётов):")
-    if news:
-        for h in news:
-            lines.append("- " + h)
+    if isinstance(news, dict):
+        lines.append("НОВОСТИ ЗА ПОСЛЕДНИЕ 24 ЧАСА (для новостного фона, не для технических расчётов; "
+                     "в скобках — сколько часов назад и источник):")
+        if news.get("fng"):
+            lines.append(news["fng"])
+        lines.append("Крипто:")
+        if news.get("crypto"):
+            for h in news["crypto"]:
+                lines.append("- " + h)
+        else:
+            lines.append("(крипто-новости недоступны в этот раз)")
+        lines.append("Макро и рынки США:")
+        if news.get("macro"):
+            for h in news["macro"]:
+                lines.append("- " + h)
+        else:
+            lines.append("(макроновости недоступны в этот раз)")
     else:
-        lines.append("(новости недоступны в этот раз)")
+        lines.append("СВЕЖИЕ НОВОСТИ (для оценки фона, не для технических расчётов):")
+        if news:
+            for h in news:
+                lines.append("- " + h)
+        else:
+            lines.append("(новости недоступны в этот раз)")
 
     if session_lines:
         lines.append("")
@@ -2548,7 +2730,7 @@ def generate_btc_analysis(slot=None, extra_lines=None, want_mood=False, record=T
     if metrics is None:
         return None, "Не удалось получить достаточно свечей BTC с Bybit", None
 
-    news = get_crypto_news_headlines()
+    news = get_btc_news_context()
     whale_summary = get_last_whale_summary_text() if WHALES_ENABLED else None
     volume_summary = get_last_volume_summary_text() if VOLUME_ENABLED else None
 
@@ -2598,7 +2780,7 @@ def run_btc_analysis(send=True, slot=None):
         + "<i>Usoltsev Signals · " + CLAUDE_MODEL + "</i>"
     )
 
-    if send and not send_telegram(full_text, THREAD_GENERAL):
+    if send and not send_telegram_long(full_text, THREAD_GENERAL):
         return None, "сообщение не ушло в Telegram"
 
     return full_text, None
@@ -3467,7 +3649,7 @@ def run_us_premarket(send=True):
         else:
             # не влезает в лимит Telegram — два сообщения подряд
             sent = send_telegram(head, THREAD_GENERAL)
-            sent = send_telegram(tail, THREAD_GENERAL) and sent
+            sent = send_telegram_long(tail, THREAD_GENERAL) and sent
     return text, sent
 
 def us_premarket_loop():
@@ -4084,6 +4266,12 @@ def health():
         "неудачные попытки сейчас": {k: v[0] for k, v in _slot_fail.items()},
     }
     return json.dumps(body, indent=2, ensure_ascii=False), 200, {"Content-Type": "application/json; charset=utf-8"}
+
+@app.route("/test_news")
+def test_news():
+    """Что получит анализ BTC в блоке новостей: сколько материалов дал каждый источник и сами строки."""
+    ctx = get_btc_news_context()
+    return json.dumps(ctx, indent=2, ensure_ascii=False), 200, {"Content-Type": "application/json; charset=utf-8"}
 
 @app.route("/test_btc_inputs")
 def test_btc_inputs():
