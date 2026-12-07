@@ -2056,6 +2056,95 @@ def calc_atr(rows, period=14):
         return None
     return sum(trs[-period:]) / period
 
+def calc_ema_series(closes, period):
+    """EMA по всему списку (от старых к новым). Первые period-1 значений = None."""
+    if len(closes) < period:
+        return [None] * len(closes)
+    k = 2.0 / (period + 1)
+    out = [None] * (period - 1)
+    ema = sum(closes[:period]) / period
+    out.append(ema)
+    for price in closes[period:]:
+        ema = price * k + ema * (1 - k)
+        out.append(ema)
+    return out
+
+def build_btc_trend(rows_4h, rows_1d, price, ema50_4h, ema200_4h):
+    """Готовая картина тренда для модели: изменения за 3/7/30 дней, средние на дневке и их
+    наклон, диапазон 7 дней, ATR дневки и итоговая метка тренда по 5 признакам."""
+    closes_1d = [float(r[4]) for r in rows_1d]
+    closes_4h = [float(r[4]) for r in rows_4h]
+
+    def chg(days):
+        if len(closes_1d) > days:
+            base = closes_1d[-1 - days]
+            return (price - base) / base * 100 if base else 0
+        return None
+    chg_3d, chg_7d, chg_30d = chg(3), chg(7), chg(30)
+
+    ema20_d_s = calc_ema_series(closes_1d, 20)
+    ema50_d_s = calc_ema_series(closes_1d, 50)
+    ema20_d = ema20_d_s[-1]
+    ema50_d = ema50_d_s[-1]
+    ema20_slope = None
+    if ema20_d is not None and len(ema20_d_s) > 6 and ema20_d_s[-6]:
+        ema20_slope = (ema20_d - ema20_d_s[-6]) / ema20_d_s[-6] * 100   # за 5 дней, %
+    ema50_4h_s = calc_ema_series(closes_4h, 50)
+    ema50_4h_slope = None
+    if ema50_4h_s[-1] is not None and len(ema50_4h_s) > 7 and ema50_4h_s[-7]:
+        ema50_4h_slope = (ema50_4h_s[-1] - ema50_4h_s[-7]) / ema50_4h_s[-7] * 100   # за 24ч, %
+
+    atr_d = calc_atr(rows_1d, 14)
+    atr_pct = atr_d / price * 100 if atr_d and price else None
+
+    last7 = rows_4h[-42:]
+    hi7 = max(float(r[2]) for r in last7)
+    lo7 = min(float(r[3]) for r in last7)
+    pos7 = (price - lo7) / (hi7 - lo7) * 100 if hi7 > lo7 else 50
+
+    # Метка тренда: 5 признаков по +1/-1, сумма >= 3 — тренд, иначе диапазон/смешанно
+    score = 0
+    if ema50_4h:
+        score += 1 if price > ema50_4h else -1
+    if ema50_4h and ema200_4h:
+        score += 1 if ema50_4h > ema200_4h else -1
+    if ema20_d:
+        score += 1 if price > ema20_d else -1
+    if ema20_slope is not None:
+        score += 1 if ema20_slope > 0 else -1
+    if chg_7d is not None and atr_pct:
+        if chg_7d >= atr_pct:
+            score += 1
+        elif chg_7d <= -atr_pct:
+            score -= 1
+    if score >= 3:
+        label = "ВОСХОДЯЩИЙ"
+    elif score <= -3:
+        label = "НИСХОДЯЩИЙ"
+    else:
+        label = "ДИАПАЗОН / СМЕШАННЫЙ"
+
+    # Короткое движение против старшего тренда (отскок или откат)
+    # (цена ушла от экстремума 7 дней против тренда больше чем на дневной ATR)
+    counter = None
+    if atr_pct:
+        from_lo = (price - lo7) / lo7 * 100 if lo7 else 0
+        from_hi = (hi7 - price) / hi7 * 100 if hi7 else 0
+        if label == "НИСХОДЯЩИЙ" and from_lo >= atr_pct:
+            counter = ("отскок вверх внутри нисходящего тренда: +" + "{:.1f}".format(from_lo)
+                       + "% от минимума 7 дней")
+        elif label == "ВОСХОДЯЩИЙ" and from_hi >= atr_pct:
+            counter = ("откат вниз внутри восходящего тренда: -" + "{:.1f}".format(from_hi)
+                       + "% от максимума 7 дней")
+
+    return {
+        "chg_3d": chg_3d, "chg_7d": chg_7d, "chg_30d": chg_30d,
+        "ema20_d": ema20_d, "ema50_d": ema50_d, "ema20_d_slope": ema20_slope,
+        "ema50_4h_slope": ema50_4h_slope, "atr_d_pct": atr_pct,
+        "hi7": hi7, "lo7": lo7, "pos7": pos7,
+        "score": score, "label": label, "counter": counter,
+    }
+
 def build_btc_metrics():
     """Считает все числовые метрики по BTC: EMA/RSI на 4ч, объём к среднему,
     ближайшие уровни поддержки/сопротивления. Возвращает словарь с готовыми цифрами
@@ -2073,8 +2162,9 @@ def build_btc_metrics():
     ema200 = calc_ema(closes_4h, 200) if len(closes_4h) >= 200 else calc_ema(closes_4h, min(200, len(closes_4h) - 1))
     rsi14  = calc_rsi(closes_4h, 14)
 
-    cur_vol = vols_4h[-1]
-    avg_vol_4h = sum(vols_4h[-21:-1]) / 20 if len(vols_4h) >= 21 else sum(vols_4h) / len(vols_4h)
+    # Последняя 4ч свеча ещё не закрыта — объём берём по последней ЗАКРЫТОЙ (предпоследней)
+    cur_vol = vols_4h[-2]
+    avg_vol_4h = sum(vols_4h[-22:-2]) / 20 if len(vols_4h) >= 22 else sum(vols_4h[:-1]) / max(1, len(vols_4h) - 1)
     vol_ratio = cur_vol / avg_vol_4h if avg_vol_4h > 0 else 0
 
     support, resistance, cur_price = find_support_resistance(rows_4h, lookback=60)
@@ -2083,9 +2173,12 @@ def build_btc_metrics():
     price_24h_ago = closes_4h[-1 - change_24h_4h_bars] if len(closes_4h) > change_24h_4h_bars else closes_4h[0]
     change_24h_pct = (cur_price - price_24h_ago) / price_24h_ago * 100 if price_24h_ago else 0
 
+    trend = build_btc_trend(rows_4h, rows_1d, cur_price, ema50, ema200)
+
     return {
         "price": cur_price,
         "change_24h_pct": change_24h_pct,
+        "trend": trend,
         "ema50": ema50,
         "ema200": ema200,
         "rsi14": rsi14,
@@ -2170,11 +2263,11 @@ def build_btc_analysis_prompt(metrics, news, whale_summary, volume_summary,
         "уровни и цифры. Структура ответа СТРОГО такая (используй HTML-теги Telegram: "
         "<b>жирный</b>, обычный перенос строки — НЕ используй markdown ** или #):\n\n"
         "1) Заголовок одной фразой, отражающий суть текущей картины.\n"
-        "2) Блок 'Где мы:' — 2-4 предложения: текущая цена, тренд по EMA, RSI, объём, "
-        "куда давит рынок.\n"
-        "3) 2-3 сценария (например 'Пробой вниз', 'Боковик', 'Отскок вверх'), каждый с "
-        "оценкой вероятности в % (сумма всех сценариев = 100%), кратким описанием, "
-        "конкретным триггером (что должно произойти технически) и целевым уровнем.\n"
+        "2) Блок 'Где мы:' — 2-4 предложения: текущая цена, старший тренд (метка из блока ТРЕНД "
+        "и изменения за 7 и 30 дней), RSI, объём, куда давит рынок.\n"
+        "3) 2-3 сценария, каждый назван по направлению движения цены, с оценкой вероятности в % "
+        "(сумма всех сценариев = 100%), кратким описанием, конкретным триггером (что должно "
+        "произойти технически) и целевым уровнем. Первым пиши самый вероятный.\n"
         "4) Блок 'Макрофон и деривативы:' — 2-4 предложения: что показывают доходности, "
         "доллар, иена, золото, нефть, VIX и фьючерсы на индексы, что показывают ставка "
         "финансирования, открытый интерес и соотношение лонгов/шортов, какие события "
@@ -2195,6 +2288,14 @@ def build_btc_analysis_prompt(metrics, news, whale_summary, volume_summary,
         "перегретые лонги, риск каскада ликвидаций вниз; отрицательная ставка при росте "
         "интереса — перегретые шорты, риск шорт-сквиза; падение открытого интереса вместе "
         "с ценой — закрытие позиций, а не новый тренд.\n\n"
+        "Как определять основной сценарий: опирайся на блок ТРЕНД (он посчитан по формулам). "
+        "Если метка ВОСХОДЯЩИЙ или НИСХОДЯЩИЙ — основной сценарий идёт по тренду, если в данных "
+        "нет явного сигнала разворота (слом структуры, закрепление за EMA200 4ч, расхождение RSI). "
+        "Если отмечено движение против тренда (отскок или откат) — прямо скажи, что это отскок/откат, "
+        "и оцени, продолжится он или тренд возобновится. Боковик делай основным сценарием и FLAT "
+        "в машинной строке ставь ТОЛЬКО когда метка тренда ДИАПАЗОН / СМЕШАННЫЙ и цена внутри "
+        "диапазона 7 дней. Не прячься в боковик из осторожности: читатель торгует направление, "
+        "нужен ясный перевес в одну сторону. Небольшой или незакрытый объём — не повод называть рынок боковиком.\n\n"
         "Проценты вероятности — твоя экспертная оценка на основе предоставленных цифр, "
         "истории свечей и новостного фона. Не выдумывай технические цифры (EMA, RSI, "
         "уровни) — используй ТОЛЬКО те, что даны тебе явно ниже, они посчитаны точно "
@@ -2224,11 +2325,34 @@ def build_btc_analysis_prompt(metrics, news, whale_summary, volume_summary,
         lines.append("EMA200 (4ч): $" + "{:,.0f}".format(metrics["ema200"]))
     if metrics["rsi14"] is not None:
         lines.append("RSI(14) на 4ч: " + "{:.1f}".format(metrics["rsi14"]))
-    lines.append("Текущий объём (4ч бар) к среднему за 20 баров: ×" + "{:.2f}".format(metrics["vol_ratio"]))
+    lines.append("Объём последнего закрытого 4ч бара к среднему за 20 баров: ×" + "{:.2f}".format(metrics["vol_ratio"]))
     if metrics["support"]:
         lines.append("Ближайшая поддержка: $" + "{:,.0f}".format(metrics["support"]))
     if metrics["resistance"]:
         lines.append("Ближайшее сопротивление: $" + "{:,.0f}".format(metrics["resistance"]))
+
+    t = metrics.get("trend")
+    if t:
+        def _pct(v):
+            return "н/д" if v is None else "{:+.2f}".format(v) + "%"
+        lines.append("")
+        lines.append("ТРЕНД (посчитан по формулам, используй как основу для основного сценария):")
+        lines.append("Метка старшего тренда: " + t["label"] + " (баллы " + "{:+d}".format(t["score"])
+                     + " из ±5: цена vs EMA50 4ч, EMA50 vs EMA200 4ч, цена vs EMA20 дневки, наклон EMA20 дневки, изменение за 7 дней)")
+        if t["counter"]:
+            lines.append("Сейчас: " + t["counter"])
+        lines.append("Изменение цены: за 3 дня " + _pct(t["chg_3d"]) + ", за 7 дней " + _pct(t["chg_7d"])
+                     + ", за 30 дней " + _pct(t["chg_30d"]))
+        if t["ema20_d"]:
+            lines.append("EMA20 (дневка): $" + "{:,.0f}".format(t["ema20_d"]) + ", наклон за 5 дней " + _pct(t["ema20_d_slope"]))
+        if t["ema50_d"]:
+            lines.append("EMA50 (дневка): $" + "{:,.0f}".format(t["ema50_d"]))
+        if t["ema50_4h_slope"] is not None:
+            lines.append("Наклон EMA50 (4ч) за 24ч: " + _pct(t["ema50_4h_slope"]))
+        lines.append("Диапазон 7 дней: $" + "{:,.0f}".format(t["lo7"]) + " – $" + "{:,.0f}".format(t["hi7"])
+                     + ", цена на " + "{:.0f}".format(t["pos7"]) + "% диапазона (0 = минимум, 100 = максимум)")
+        if t["atr_d_pct"]:
+            lines.append("Средний дневной размах (ATR14 дневки): " + "{:.2f}".format(t["atr_d_pct"]) + "% от цены")
 
     lines.append("")
     lines.append("СВЕЖИЕ НОВОСТИ (для оценки фона, не для технических расчётов):")
@@ -2278,18 +2402,27 @@ def build_btc_analysis_prompt(metrics, news, whale_summary, volume_summary,
 
     lines.append("")
     lines.append("ИСТОРИЯ СВЕЧЕЙ ДЛЯ КОНТЕКСТА (4ч, последние ~7 дней, "
-                  "формат [время, open, high, low, close, volume]):")
+                  "формат: время UTC, open, high, low, close, volume; последняя свеча не закрыта):")
     for row in metrics["rows_4h_tail"]:
-        lines.append(str(row[:6]))
+        lines.append(fmt_kline_row(row, "%d.%m %H:%M"))
 
     lines.append("")
     lines.append("ИСТОРИЯ СВЕЧЕЙ ДЛЯ КОНТЕКСТА (дневные, последний месяц, "
-                  "формат [время, open, high, low, close, volume]):")
+                  "формат: дата, open, high, low, close, volume; последняя свеча не закрыта):")
     for row in metrics["rows_1d_tail"]:
-        lines.append(str(row[:6]))
+        lines.append(fmt_kline_row(row, "%d.%m"))
 
     user_prompt = "\n".join(lines)
     return system_prompt, user_prompt
+
+def fmt_kline_row(row, date_fmt):
+    """Свеча Bybit -> читаемая строка: дата UTC, O H L C V."""
+    try:
+        dt = datetime.fromtimestamp(int(row[0]) / 1000, tz=timezone.utc).strftime(date_fmt)
+        return (dt + "  " + " ".join("{:.0f}".format(float(x)) for x in row[1:5])
+                + "  " + "{:.0f}".format(float(row[5])))
+    except:
+        return str(row[:6])
 
 def get_last_whale_summary_text(coin="BTC"):
     """Короткая сводка последних китовых данных из буфера для указанной монеты —
@@ -2427,7 +2560,7 @@ def generate_btc_analysis(slot=None, extra_lines=None, want_mood=False, record=T
     system_prompt, user_prompt = build_btc_analysis_prompt(metrics, news, whale_summary, volume_summary,
                                                             macro_lines, deriv_lines, calendar_lines,
                                                             session_lines, extra_lines, want_mood, max_chars)
-    text, error = call_claude_opus(system_prompt, user_prompt, max_tokens=2400)
+    text, error = call_claude_opus(system_prompt, user_prompt, max_tokens=4000)
     if error:
         return None, error, None
 
