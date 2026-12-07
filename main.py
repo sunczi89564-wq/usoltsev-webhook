@@ -2242,6 +2242,7 @@ NEWS_HEADERS = {
 NEWS_MAX_AGE_H   = 24
 NEWS_MAX_CRYPTO  = 20
 NEWS_MAX_MACRO   = 8
+NEWS_MACRO_PER_SOURCE = 3   # не больше 3 макроновостей с одной ленты
 NEWS_PER_SOURCE  = 8
 
 def _strip_html(text):
@@ -2315,7 +2316,7 @@ def fetch_feed_items(name, url, per_source=NEWS_PER_SOURCE):
         return out, type(e).__name__ + ": " + str(e)[:120]
     return out, (None if out else "лента пустая")
 
-def _collect_news(sources, max_items):
+def _collect_news(sources, max_items, max_per_source=None):
     now = datetime.now(timezone.utc)
     items, per_src = [], {}
     for name, urls in sources:
@@ -2338,6 +2339,14 @@ def _collect_news(sources, max_items):
         fresh.append(it)
     # свежие сверху, без даты — в конец
     fresh.sort(key=lambda x: x["dt"] or datetime(1970, 1, 1, tzinfo=timezone.utc), reverse=True)
+    if max_per_source:
+        # не даём одной ленте забить весь блок
+        capped, cnt = [], {}
+        for it in fresh:
+            cnt[it["src"]] = cnt.get(it["src"], 0) + 1
+            if cnt[it["src"]] <= max_per_source:
+                capped.append(it)
+        fresh = capped
     lines = []
     for it in fresh[:max_items]:
         if it["dt"] is not None:
@@ -2365,7 +2374,7 @@ def get_fear_greed_line():
 def get_btc_news_context():
     """Всё для новостного блока анализа: крипто- и макроновости за 24ч + индекс страха/жадности."""
     crypto, src_c = _collect_news(NEWS_CRYPTO_SOURCES, NEWS_MAX_CRYPTO)
-    macro, src_m = _collect_news(NEWS_MACRO_SOURCES, NEWS_MAX_MACRO)
+    macro, src_m = _collect_news(NEWS_MACRO_SOURCES, NEWS_MAX_MACRO, NEWS_MACRO_PER_SOURCE)
     src_c.update(src_m)
     return {"crypto": crypto, "macro": macro, "fng": get_fear_greed_line(), "sources": src_c}
 
