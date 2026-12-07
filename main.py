@@ -2232,8 +2232,10 @@ NEWS_MACRO_SOURCES = [
                        "https://www.cnbc.com/id/100003114/device/rss/rss.html"]),
     ("Yahoo Finance", ["https://finance.yahoo.com/news/rssindex",
                        "https://feeds.finance.yahoo.com/rss/2.0/headline?s=%5EGSPC,%5EIXIC,BTC-USD&region=US&lang=en-US"]),
-    ("MarketWatch",   ["https://feeds.content.dowjones.io/public/rss/mw_topstories",
-                       "https://feeds.marketwatch.com/marketwatch/topstories/"]),
+    ("Investing.com", ["https://www.investing.com/rss/news_14.rss",     # экономика и рынки
+                       "https://www.investing.com/rss/news_95.rss"]),    # экономические данные
+    # MarketWatch: «Top Stories» полна светской хроники, берём ленту срочных рыночных новостей
+    ("MarketWatch",   ["https://feeds.content.dowjones.io/public/rss/mw_bulletins"]),
 ]
 NEWS_HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36",
