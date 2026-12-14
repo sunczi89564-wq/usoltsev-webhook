@@ -958,7 +958,7 @@ def send_signal_group(signals, thread_id):
             signals_header += "Отбой от канала + UT Bot + MACD + разворот RSI.\n"
         if is_st:
             signals_header += "Strike: смена тренда канала (свеча закрыта).\n"
-            # Анализ сигнала: уровни, пробой, старшие ТФ -> вероятность отработки
+            # Анализ сигнала: уровни объёма, пробой, старшие ТФ, EMA200 -> вероятность отработки
             try:
                 an_text, an_data = analyze_strike_signal(ticker, sig, sig_tf)
                 if an_text:
@@ -4354,30 +4354,35 @@ if WHALES_ENABLED:
 #   2) пробит ли уровень в сторону сделки за последние свечи;
 #   3) запас хода до следующего уровня, в ATR;
 #   4) старшие ТФ (EMA20/EMA50, как в таблице MTF) и сторона от EMA200.
+# Уровни считаются 1:1 как в индикаторе Volume & Level (главный + до 3 объёмных пиков).
+# Веса подбираются ОТДЕЛЬНО для каждого ТФ; основной фокус — 15м.
 # «Отработка» = цена прошла +SCORE_TP_ATR·ATR раньше, чем -SCORE_SL_ATR·ATR
 # (в пределах SCORE_HORIZON свечей). Веса подбираются логистической регрессией
 # на истории Strike по монетам из SCORE_COINS, автоматически раз в неделю.
 
 SCORE_COINS = ["BTCUSDT", "ETHUSDT", "LINKUSDT", "1000PEPEUSDT", "FARTCOINUSDT"]
 SCORE_TFS = ["15", "60", "720"]
+SCORE_ANALYZE_TFS = {"15", "60", "720"}
 SCORE_TP_ATR = 1.5
 SCORE_SL_ATR = 1.5
 SCORE_HORIZON = 100
 SCORE_WEIGHTS_FILE = "signal_score_model.json"
 SCORE_LOG_FILE = "signal_score_log.json"
 SCORE_RECALIBRATE_DAYS = 7
-SCORE_HISTORY_BARS = {"15": 5000, "60": 5000, "720": 1000}
+SCORE_HISTORY_BARS = {"15": 15000, "60": 5000, "720": 1000}   # 15м ~5 мес, 1ч ~7 мес, 12ч ~16 мес
 
 TF_MS = {"15": 900000, "60": 3600000, "240": 14400000, "720": 43200000,
          "D": 86400000, "W": 604800000}
-TF_SHORT = {"15": "15м", "60": "1ч", "240": "4ч", "720": "12ч", "D": "1д", "W": "1н"}
 MTF_LADDER = ["15", "60", "240", "720", "D", "W"]
+TF_SHORT = {"15": "15м", "60": "1ч", "240": "4ч", "720": "12ч", "D": "1д", "W": "1н"}
 
-SCORE_FEATURES = ["block", "block_dist", "broken", "mtf", "ema200"]
+SCORE_FEATURES = ["block", "block_poc", "broken", "broken_poc", "room", "mtf", "ema200"]
+SCORE_WEIGHTS_FILE_VERSION = 3
 # Стартовые веса (до первой калибровки) — экспертные, в лог-шансах
 SCORE_DEFAULT_MODEL = {
-    "weights": {"block": -0.9, "block_dist": 0.3, "broken": 0.5, "mtf": 0.8, "ema200": 0.25},
-    "bias": -0.45,
+    "weights": {"block": -0.5, "block_poc": -0.4, "broken": 0.2, "broken_poc": 0.3, "room": 0.3,
+                "mtf": 0.5, "ema200": 0.2},
+    "bias": -0.1,
     "calibrated": False,
 }
 
@@ -4519,11 +4524,6 @@ def volume_levels(rows, lookback=100, nrows=50, n_extra=3, peak_win=3, min_pct=2
     levels = []
     for c in chosen:
         levels.append((bot + (c + 0.5) * step, "главный уровень" if c == poc else "уровень"))
-    # максимум/минимум периода — без текущей свечи (иначе свежий пробой хая всегда «упирается»)
-    prev = rows[-lookback - 1:-1]
-    if len(prev) >= 20:
-        levels.append((max(r[2] for r in prev), "максимум периода"))
-        levels.append((min(r[3] for r in prev), "минимум периода"))
     return levels
 
 
@@ -4555,7 +4555,7 @@ def mtf_trend_at(htf_rows, htf_interval, t_ms, cache):
 
 
 def score_features(rows, i, side, atr_val, ema200_val, mtf_list):
-    """Факторы сигнала на свече i. mtf_list — список (ТФ, тренд) старших ТФ."""
+    """Факторы сигнала на свече i: уровни объёма, старшие ТФ, EMA200."""
     c = rows[i][4]
     d = 1 if side == "LONG" else -1
     sub = rows[:i + 1]
@@ -4580,34 +4580,38 @@ def score_features(rows, i, side, atr_val, ema200_val, mtf_list):
             break
     room = min(room_lvl[0], 6.0) if room_lvl else 6.0
 
-    # 2) пробой: закрытие сейчас за уровнем, а за 1..5 свечей до этого — по другую сторону
+    # 2) пробой: закрытие сейчас за уровнем, а за 1..3 свечи до этого — по другую сторону
     broken_lvl = None
-    prev_closes = [r[4] for r in rows[max(0, i - 5):i]]
+    prev_closes = [r[4] for r in rows[max(0, i - 3):i]]
     for p, name in levels:
         if (c - p) * d > 0.1 * atr_val and any((pc - p) * d < 0 for pc in prev_closes):
             if broken_lvl is None or abs(p - c) < abs(broken_lvl[0] - c):
                 broken_lvl = (p, name)
 
-    # 3) старшие ТФ
+    block_dist = ahead[0][0] if ahead else None     # расстояние до ближайшего уровня по ходу, ATR
+
+    # 3) старшие ТФ (+ свой ТФ), как в таблице MTF
     valid = [t for _, t in mtf_list if t is not None]
     agree = sum(1 for t in valid if t == d)
     against = sum(1 for t in valid if t == -d)
     mtf = (agree - against) / len(valid) if valid else 0.0
-
+    # 4) сторона от EMA200
     ema_with = 0.0
     if ema200_val:
         ema_with = 1.0 if (c - ema200_val) * d > 0 else -1.0
-
     feats = {
         "block": 1.0 if block_lvl else 0.0,
-        "block_dist": room / 6.0,
+        "block_poc": 1.0 if block_lvl and block_lvl[2] == "главный уровень" else 0.0,
         "broken": 1.0 if broken_lvl else 0.0,
+        "broken_poc": 1.0 if broken_lvl and broken_lvl[1] == "главный уровень" else 0.0,
+        "room": room / 6.0,
         "mtf": mtf,
         "ema200": ema_with,
     }
     info.update({"block_lvl": block_lvl, "room_lvl": room_lvl, "room": room,
-                 "broken_lvl": broken_lvl, "mtf_list": mtf_list, "agree": agree,
-                 "against": against, "n_mtf": len(valid), "ema200": ema200_val})
+                 "broken_lvl": broken_lvl, "near_dist": block_dist,
+                 "mtf_list": mtf_list, "agree": agree, "against": against, "n_mtf": len(valid),
+                 "ema200": ema200_val})
     return feats, info
 
 
@@ -4651,14 +4655,21 @@ def mtf_intervals_for(tf):
     return res
 
 
-def load_score_model():
+def load_score_models():
     m = load_json_file(SCORE_WEIGHTS_FILE, None)
-    if not m or "weights" not in m:
-        return dict(SCORE_DEFAULT_MODEL)
+    if not m or m.get("version") != SCORE_WEIGHTS_FILE_VERSION or "by_tf" not in m:
+        return None
     return m
 
 
-def fit_logistic(X, y, l2=0.05, iters=1500, lr=0.5):
+def load_score_model(tf="15"):
+    m = load_score_models()
+    if not m:
+        return dict(SCORE_DEFAULT_MODEL)
+    return m["by_tf"].get(_norm_interval(tf)) or dict(SCORE_DEFAULT_MODEL)
+
+
+def fit_logistic(X, y, l2=0.05, iters=800, lr=0.8):
     n = len(X)
     w = [0.0] * len(SCORE_FEATURES)
     b = 0.0
@@ -4692,18 +4703,34 @@ def _bucket_report(probs, ys):
 def _factor_report(samples):
     def rate(sel):
         return {"сигналов": len(sel), "отработало %": round(100.0 * sum(s["y"] for s in sel) / len(sel), 1) if sel else None}
+    def nd(s):
+        return s["near"] if s["near"] is not None else 99
     return {
         "все сигналы": rate(samples),
-        "упор в уровень": rate([s for s in samples if s["f"]["block"] == 1]),
+        "ближайший уровень по ходу сделки": {
+            "прямо в уровне (до 0.3 ATR)": rate([s for s in samples if nd(s) <= 0.3]),
+            "0.3–0.6 ATR": rate([s for s in samples if 0.3 < nd(s) <= 0.6]),
+            "0.6–1.5 ATR": rate([s for s in samples if 0.6 < nd(s) <= 1.5]),
+            "1.5–3 ATR": rate([s for s in samples if 1.5 < nd(s) <= 3]),
+            "дальше 3 ATR": rate([s for s in samples if 3 < nd(s) < 99]),
+            "уровней по ходу нет": rate([s for s in samples if nd(s) == 99]),
+        },
+        "упор в главный уровень": rate([s for s in samples if s["f"]["block_poc"] == 1]),
+        "упор в другой уровень": rate([s for s in samples if s["f"]["block"] == 1 and s["f"]["block_poc"] == 0]),
         "без упора": rate([s for s in samples if s["f"]["block"] == 0]),
-        "пробой уровня": rate([s for s in samples if s["f"]["broken"] == 1]),
+        "пробит главный уровень": rate([s for s in samples if s["f"]["broken_poc"] == 1]),
+        "пробит другой уровень": rate([s for s in samples if s["f"]["broken"] == 1 and s["f"]["broken_poc"] == 0]),
         "без пробоя": rate([s for s in samples if s["f"]["broken"] == 0]),
+        "пробой и нет упора": rate([s for s in samples if s["f"]["broken"] == 1 and s["f"]["block"] == 0]),
+        "упор и нет пробоя": rate([s for s in samples if s["f"]["broken"] == 0 and s["f"]["block"] == 1]),
         "старшие ТФ за": rate([s for s in samples if s["f"]["mtf"] > 0.3]),
+        "старшие ТФ смешанно": rate([s for s in samples if -0.3 <= s["f"]["mtf"] <= 0.3]),
         "старшие ТФ против": rate([s for s in samples if s["f"]["mtf"] < -0.3]),
         "по EMA200": rate([s for s in samples if s["f"]["ema200"] > 0]),
         "против EMA200": rate([s for s in samples if s["f"]["ema200"] < 0]),
-        "запас хода ≥3 ATR": rate([s for s in samples if s["f"]["block_dist"] >= 0.5]),
-        "запас хода <3 ATR": rate([s for s in samples if s["f"]["block_dist"] < 0.5]),
+        "без упора + ТФ за": rate([s for s in samples if s["f"]["block"] == 0 and s["f"]["mtf"] > 0.3]),
+        "упор + ТФ против": rate([s for s in samples if s["f"]["block"] == 1 and s["f"]["mtf"] < -0.3]),
+        "по монетам": {sym: rate([s for s in samples if s["sym"] == sym]) for sym in sorted(set(s["sym"] for s in samples))},
     }
 
 
@@ -4740,18 +4767,48 @@ def collect_score_samples(coins=None, tfs=None, log=None):
                     continue
                 t_ms = rows[i][0] + TF_MS[tf]
                 mtf_list = [(h, mtf_trend_at(htf_data[h], h, t_ms, ema_cache)) for h in htfs]
-                feats, _ = score_features(rows, i, side, atr[i], ema200[i], mtf_list)
+                feats, finfo = score_features(rows, i, side, atr[i], ema200[i], mtf_list)
                 if feats is None:
                     continue
                 y = outcome_after(rows, i, side, atr[i])
                 if y is None:
                     continue
-                samples.append({"t": t_ms, "sym": sym, "tf": tf, "side": side, "f": feats, "y": y})
+                samples.append({"t": t_ms, "sym": sym, "tf": tf, "side": side, "f": feats, "y": y,
+                                "near": finfo.get("near_dist")})
                 n_sig += 1
             if log is not None:
                 log.append(sym + " " + tf + ": свечей " + str(len(rows)) + ", сигналов " + str(n_sig))
     samples.sort(key=lambda s: s["t"])
     return samples
+
+
+def _fit_and_report(samples):
+    X = [[s["f"][k] for k in SCORE_FEATURES] for s in samples]
+    y = [s["y"] for s in samples]
+    cut = int(len(samples) * 0.7)
+    w_tr, b_tr = fit_logistic(X[:cut], y[:cut])
+    m_tr = {"weights": dict(zip(SCORE_FEATURES, w_tr)), "bias": b_tr}
+    test_probs = [score_prob(dict(zip(SCORE_FEATURES, x)), m_tr) for x in X[cut:]]
+    test_rep = _bucket_report(test_probs, y[cut:])
+    strong = test_rep["сильный (≥55%)"]
+    weak = test_rep["слабый (<45%)"]
+    works = (strong["отработало %"] is not None and weak["отработало %"] is not None
+             and strong["отработало %"] - weak["отработало %"] >= 8
+             and strong["сигналов"] >= 15 and weak["сигналов"] >= 15)
+    w_all, b_all = fit_logistic(X, y)
+    return {
+        "weights": {k: round(v, 4) for k, v in zip(SCORE_FEATURES, w_all)},
+        "bias": round(b_all, 4),
+        "calibrated": True,
+        "works_on_test": works,
+        "report": {
+            "сигналов всего": len(samples),
+            "факторы (вся история)": _factor_report(samples),
+            "проверка на последних 30% (модель их не видела)": test_rep,
+            "вывод": ("оценка разделяет сильные и слабые сигналы" if works
+                      else "на проверке оценка разделяет сигналы слабо — проценты ориентировочные"),
+        },
+    }
 
 
 def calibrate_signal_score():
@@ -4761,35 +4818,26 @@ def calibrate_signal_score():
     try:
         log = []
         samples = collect_score_samples(log=log)
-        if len(samples) < 150:
+        if len(samples) < 100:
             return {"ошибка": "мало сигналов для калибровки: " + str(len(samples)), "лог": log}
-        X = [[s["f"][k] for k in SCORE_FEATURES] for s in samples]
-        y = [s["y"] for s in samples]
-        cut = int(len(samples) * 0.7)
-        w_tr, b_tr = fit_logistic(X[:cut], y[:cut])
-        m_tr = {"weights": dict(zip(SCORE_FEATURES, w_tr)), "bias": b_tr}
-        test_probs = [score_prob(dict(zip(SCORE_FEATURES, x)), m_tr) for x in X[cut:]]
-        test_rep = _bucket_report(test_probs, y[cut:])
-        strong = test_rep["сильный (≥55%)"]["отработало %"]
-        weak = test_rep["слабый (<45%)"]["отработало %"]
-        works = (strong is not None and weak is not None and strong - weak >= 8
-                 and test_rep["сильный (≥55%)"]["сигналов"] >= 15 and test_rep["слабый (<45%)"]["сигналов"] >= 15)
-        w_all, b_all = fit_logistic(X, y)
+        by_tf = {}
+        pooled = None
+        for tf in SCORE_TFS + ["все"]:
+            sub = samples if tf == "все" else [x for x in samples if x["tf"] == tf]
+            if len(sub) < 100:
+                continue
+            by_tf[tf] = _fit_and_report(sub)
+            if tf == "все":
+                pooled = by_tf.pop("все")
+        for tf in SCORE_TFS:           # мало сигналов на ТФ — берём общую модель
+            if tf not in by_tf and pooled:
+                by_tf[tf] = dict(pooled, note="мало сигналов на этом ТФ, общая модель")
         model = {
-            "weights": {k: round(v, 4) for k, v in zip(SCORE_FEATURES, w_all)},
-            "bias": round(b_all, 4),
-            "calibrated": True,
-            "works_on_test": works,
+            "version": SCORE_WEIGHTS_FILE_VERSION,
             "updated": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-            "report": {
-                "что считается отработкой": "+%.1f ATR раньше, чем -%.1f ATR, в пределах %d свечей" % (SCORE_TP_ATR, SCORE_SL_ATR, SCORE_HORIZON),
-                "сигналов всего": len(samples),
-                "факторы (вся история)": _factor_report(samples),
-                "проверка на последних 30% (модель их не видела)": test_rep,
-                "вывод": ("оценка разделяет сильные и слабые сигналы" if works
-                          else "на проверке оценка разделяет сигналы слабо — проценты ориентировочные"),
-                "лог": log,
-            },
+            "что считается отработкой": "+%.1f ATR раньше, чем -%.1f ATR, в пределах %d свечей" % (SCORE_TP_ATR, SCORE_SL_ATR, SCORE_HORIZON),
+            "by_tf": by_tf,
+            "лог": log,
         }
         save_json_file(SCORE_WEIGHTS_FILE, model)
         return model
@@ -4805,7 +4853,7 @@ def analyze_strike_signal(ticker, sig, tf):
         return None, None
     sym = to_bybit_symbol(ticker)
     tf = _norm_interval(tf)
-    if tf not in TF_MS:
+    if tf not in SCORE_ANALYZE_TFS:
         return None, None
     rows = drop_unclosed(score_fetch_klines(sym, tf, 400), tf)
     if len(rows) < 120:
@@ -4822,7 +4870,7 @@ def analyze_strike_signal(ticker, sig, tf):
     feats, info = score_features(rows, i, sig, atr[i], ema200[i], mtf_list)
     if feats is None:
         return None, None
-    model = load_score_model()
+    model = load_score_model(tf)
     p = score_prob(feats, model)
     pct = int(round(p * 100))
     if p >= 0.55:
@@ -4843,6 +4891,8 @@ def analyze_strike_signal(ticker, sig, tf):
     if info.get("broken_lvl"):
         lp, lname = info["broken_lvl"]
         lines.append("&#9989; пробит " + lname + " " + fmt_price(lp) + " " + word_dir)
+    elif not info.get("block_lvl"):
+        lines.append("&#9898; пробоя уровня нет")
     if info.get("room_lvl"):
         dist, lp, lname = info["room_lvl"]
         lines.append(("&#9989; " if dist >= 3 else "&#9888; ") + "запас хода до " + lname + " " + fmt_price(lp)
@@ -4919,7 +4969,7 @@ def signal_score_loop():
         try:
             m = load_json_file(SCORE_WEIGHTS_FILE, None)
             need = True
-            if m and m.get("updated"):
+            if m and m.get("updated") and m.get("version") == SCORE_WEIGHTS_FILE_VERSION:
                 age = datetime.now(timezone.utc) - datetime.fromisoformat(m["updated"])
                 need = age > timedelta(days=SCORE_RECALIBRATE_DAYS)
             if need:
@@ -4945,7 +4995,7 @@ def test_score():
         body["данные"] = data
     if request.args.get("live") == "1":
         body["живые сигналы"] = live_score_stats()
-    body["модель"] = load_score_model()
+    body["модель"] = load_score_models() or {"стартовые веса": SCORE_DEFAULT_MODEL}
     return json.dumps(body, indent=2, ensure_ascii=False, default=str), 200, {"Content-Type": "application/json; charset=utf-8"}
 
 
