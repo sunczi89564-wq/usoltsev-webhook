@@ -8,6 +8,7 @@ import xml.etree.ElementTree as ET
 import threading
 import time
 import re
+import math
 
 app = Flask(__name__)
 
@@ -957,6 +958,14 @@ def send_signal_group(signals, thread_id):
             signals_header += "Отбой от канала + UT Bot + MACD + разворот RSI.\n"
         if is_st:
             signals_header += "Strike: смена тренда канала (свеча закрыта).\n"
+            # Анализ сигнала: уровни, пробой, старшие ТФ -> вероятность отработки
+            try:
+                an_text, an_data = analyze_strike_signal(ticker, sig, sig_tf)
+                if an_text:
+                    signals_header += an_text
+                    log_signal_score(ticker, sig, sig_tf, price, an_data)
+            except Exception as e:
+                print("analyze_strike_signal error:", e)
 
         # USDT.D — инверсный индикатор: рост доминации стейблов = давление на крипту
         if "USDT.D" in ticker.upper():
@@ -4335,6 +4344,614 @@ if WHALES_ENABLED:
     whale_journal_thread.start()
     scheduler.add_job(weekly_whale_report, "cron", day_of_week="sun",
                       hour=dubai_to_utc_hour(WHALE_WEEKLY_HOUR_DUBAI), minute=WHALE_WEEKLY_MINUTE)
+
+# ═══════════════════════════════════════════════
+# АНАЛИЗ СИГНАЛА STRIKE: вероятность отработки
+# ═══════════════════════════════════════════════
+# Каждый сигнал Strike перед отправкой в Telegram проверяется по свечам Bybit:
+#   1) объёмные уровни (главный + 3 по профилю за 100 свечей, макс/мин периода):
+#      не упирается ли сделка в уровень по направлению входа;
+#   2) пробит ли уровень в сторону сделки за последние свечи;
+#   3) запас хода до следующего уровня, в ATR;
+#   4) старшие ТФ (EMA20/EMA50, как в таблице MTF) и сторона от EMA200.
+# «Отработка» = цена прошла +SCORE_TP_ATR·ATR раньше, чем -SCORE_SL_ATR·ATR
+# (в пределах SCORE_HORIZON свечей). Веса подбираются логистической регрессией
+# на истории Strike по монетам из SCORE_COINS, автоматически раз в неделю.
+
+SCORE_COINS = ["BTCUSDT", "ETHUSDT", "LINKUSDT", "1000PEPEUSDT", "FARTCOINUSDT"]
+SCORE_TFS = ["15", "60", "720"]
+SCORE_TP_ATR = 1.5
+SCORE_SL_ATR = 1.5
+SCORE_HORIZON = 100
+SCORE_WEIGHTS_FILE = "signal_score_model.json"
+SCORE_LOG_FILE = "signal_score_log.json"
+SCORE_RECALIBRATE_DAYS = 7
+SCORE_HISTORY_BARS = {"15": 5000, "60": 5000, "720": 1000}
+
+TF_MS = {"15": 900000, "60": 3600000, "240": 14400000, "720": 43200000,
+         "D": 86400000, "W": 604800000}
+TF_SHORT = {"15": "15м", "60": "1ч", "240": "4ч", "720": "12ч", "D": "1д", "W": "1н"}
+MTF_LADDER = ["15", "60", "240", "720", "D", "W"]
+
+SCORE_FEATURES = ["block", "block_dist", "broken", "mtf", "ema200"]
+# Стартовые веса (до первой калибровки) — экспертные, в лог-шансах
+SCORE_DEFAULT_MODEL = {
+    "weights": {"block": -0.9, "block_dist": 0.3, "broken": 0.5, "mtf": 0.8, "ema200": 0.25},
+    "bias": -0.45,
+    "calibrated": False,
+}
+
+score_lock = threading.Lock()
+
+
+def _norm_interval(tf):
+    tf = str(tf).upper()
+    return {"1D": "D", "1W": "W", "240": "240", "720": "720", "60": "60", "15": "15"}.get(tf, tf)
+
+
+def score_fetch_klines(symbol, interval, total, end_ms=None):
+    """Свечи Bybit linear с пагинацией, от старых к новым: [start, o, h, l, c, v]."""
+    out = []
+    end = end_ms
+    while len(out) < total:
+        url = ("https://api.bybit.com/v5/market/kline?category=linear&symbol=" + symbol
+               + "&interval=" + str(interval) + "&limit=1000")
+        if end:
+            url += "&end=" + str(int(end))
+        try:
+            r = requests.get(url, timeout=15).json()
+            lst = r.get("result", {}).get("list", [])
+        except:
+            lst = []
+        if not lst:
+            break
+        rows = [[int(x[0]), float(x[1]), float(x[2]), float(x[3]), float(x[4]), float(x[5])] for x in lst]
+        out = list(reversed(rows)) + out
+        end = rows[-1][0] - 1
+        if len(lst) < 1000:
+            break
+        time.sleep(0.15)
+    # убрать дубли и отсортировать
+    seen = {}
+    for r in out:
+        seen[r[0]] = r
+    res = [seen[k] for k in sorted(seen)]
+    return res[-total:]
+
+
+def drop_unclosed(rows, interval, now_ms=None):
+    if not rows:
+        return rows
+    now_ms = now_ms or int(time.time() * 1000)
+    if rows[-1][0] + TF_MS.get(interval, 0) > now_ms:
+        return rows[:-1]
+    return rows
+
+
+def rma_atr_series(rows, period=14):
+    """ATR как в Pine (ta.atr = RMA от True Range)."""
+    out = [None] * len(rows)
+    trs = []
+    atr = None
+    for i in range(len(rows)):
+        h, l = rows[i][2], rows[i][3]
+        if i == 0:
+            tr = h - l
+        else:
+            pc = rows[i - 1][4]
+            tr = max(h - l, abs(h - pc), abs(l - pc))
+        trs.append(tr)
+        if i == period - 1:
+            atr = sum(trs) / period
+        elif i >= period:
+            atr = (atr * (period - 1) + tr) / period
+        out[i] = atr
+    return out
+
+
+def ema_series_any(values, period):
+    out = [None] * len(values)
+    if len(values) < period:
+        return out
+    k = 2.0 / (period + 1)
+    e = sum(values[:period]) / period
+    out[period - 1] = e
+    for i in range(period, len(values)):
+        e = values[i] * k + e * (1 - k)
+        out[i] = e
+    return out
+
+
+def strike_signals(rows, mid_len=20, atr_len=14, flip=1.0):
+    """Повтор логики индикатора Strike (настройка «Средне»): индексы сигналов (i, 'LONG'/'SHORT')."""
+    closes = [r[4] for r in rows]
+    mid = ema_series_any(closes, mid_len)
+    atr = rma_atr_series(rows, atr_len)
+    trend = 1
+    sigs = []
+    for i in range(len(rows)):
+        if mid[i] is None or atr[i] is None:
+            continue
+        c = closes[i]
+        if trend != 1 and c > mid[i] + flip * atr[i]:
+            trend = 1
+            sigs.append((i, "LONG"))
+        elif trend != -1 and c < mid[i] - flip * atr[i]:
+            trend = -1
+            sigs.append((i, "SHORT"))
+    return sigs
+
+
+def volume_levels(rows, lookback=100, nrows=50, n_extra=3, peak_win=3, min_pct=20.0, min_gap=4):
+    """Уровни как в индикаторе Volume & Level. rows — свечи ДО сигнала включительно.
+    Возвращает список (цена, название)."""
+    win = rows[-lookback:]
+    if len(win) < 20:
+        return []
+    top = max(r[2] for r in win)
+    bot = min(r[3] for r in win)
+    if top <= bot:
+        return []
+    step = (top - bot) / nrows
+    vols = [0.0] * nrows
+    for r in win:
+        b1 = max(0, min(nrows - 1, int((r[3] - bot) / step)))
+        b2 = max(0, min(nrows - 1, int((r[2] - bot) / step)))
+        v = r[5] / (b2 - b1 + 1)
+        for b in range(b1, b2 + 1):
+            vols[b] += v
+    max_v = max(vols)
+    if max_v <= 0:
+        return []
+    poc = vols.index(max_v)
+    cands = []
+    for i, v in enumerate(vols):
+        if i == poc or v < max_v * min_pct / 100.0:
+            continue
+        if all(vols[j] <= v for j in range(max(0, i - peak_win), min(nrows, i + peak_win + 1))):
+            cands.append((v, i))
+    chosen = [poc]
+    for v, i in sorted(cands, reverse=True):
+        if len(chosen) > n_extra:
+            break
+        if all(abs(c - i) >= min_gap for c in chosen):
+            chosen.append(i)
+    levels = []
+    for c in chosen:
+        levels.append((bot + (c + 0.5) * step, "главный уровень" if c == poc else "уровень"))
+    # максимум/минимум периода — без текущей свечи (иначе свежий пробой хая всегда «упирается»)
+    prev = rows[-lookback - 1:-1]
+    if len(prev) >= 20:
+        levels.append((max(r[2] for r in prev), "максимум периода"))
+        levels.append((min(r[3] for r in prev), "минимум периода"))
+    return levels
+
+
+def mtf_trend_at(htf_rows, htf_interval, t_ms, cache):
+    """Тренд старшего ТФ по последней ЗАКРЫТОЙ к моменту t_ms свече: +1/-1/0."""
+    key = id(htf_rows)
+    if key not in cache:
+        closes = [r[4] for r in htf_rows]
+        cache[key] = (ema_series_any(closes, 20), ema_series_any(closes, 50))
+    e20, e50 = cache[key]
+    dur = TF_MS[htf_interval]
+    # бинарный поиск последней свечи с start+dur <= t_ms
+    lo, hi, idx = 0, len(htf_rows) - 1, -1
+    while lo <= hi:
+        m = (lo + hi) // 2
+        if htf_rows[m][0] + dur <= t_ms:
+            idx = m
+            lo = m + 1
+        else:
+            hi = m - 1
+    if idx < 0 or e50[idx] is None:
+        return None
+    c = htf_rows[idx][4]
+    if c > e50[idx] and e20[idx] > e50[idx]:
+        return 1
+    if c < e50[idx] and e20[idx] < e50[idx]:
+        return -1
+    return 0
+
+
+def score_features(rows, i, side, atr_val, ema200_val, mtf_list):
+    """Факторы сигнала на свече i. mtf_list — список (ТФ, тренд) старших ТФ."""
+    c = rows[i][4]
+    d = 1 if side == "LONG" else -1
+    sub = rows[:i + 1]
+    levels = volume_levels(sub)
+    info = {"price": c, "atr": atr_val, "levels": levels}
+    if not atr_val or atr_val <= 0:
+        return None, info
+
+    # 1) уровень по направлению сделки (или прямо на цене, ещё не пробит)
+    ahead = []
+    for p, name in levels:
+        dist = (p - c) * d / atr_val          # >0 — уровень впереди по ходу сделки
+        if dist >= -0.2:
+            ahead.append((dist, p, name))
+    ahead.sort()
+    block_lvl = ahead[0] if ahead and ahead[0][0] <= 0.6 else None
+    # запас хода до ближайшего уровня, который ещё не «в упор»
+    room_lvl = None
+    for a in ahead:
+        if a[0] > 0.6:
+            room_lvl = a
+            break
+    room = min(room_lvl[0], 6.0) if room_lvl else 6.0
+
+    # 2) пробой: закрытие сейчас за уровнем, а за 1..5 свечей до этого — по другую сторону
+    broken_lvl = None
+    prev_closes = [r[4] for r in rows[max(0, i - 5):i]]
+    for p, name in levels:
+        if (c - p) * d > 0.1 * atr_val and any((pc - p) * d < 0 for pc in prev_closes):
+            if broken_lvl is None or abs(p - c) < abs(broken_lvl[0] - c):
+                broken_lvl = (p, name)
+
+    # 3) старшие ТФ
+    valid = [t for _, t in mtf_list if t is not None]
+    agree = sum(1 for t in valid if t == d)
+    against = sum(1 for t in valid if t == -d)
+    mtf = (agree - against) / len(valid) if valid else 0.0
+
+    ema_with = 0.0
+    if ema200_val:
+        ema_with = 1.0 if (c - ema200_val) * d > 0 else -1.0
+
+    feats = {
+        "block": 1.0 if block_lvl else 0.0,
+        "block_dist": room / 6.0,
+        "broken": 1.0 if broken_lvl else 0.0,
+        "mtf": mtf,
+        "ema200": ema_with,
+    }
+    info.update({"block_lvl": block_lvl, "room_lvl": room_lvl, "room": room,
+                 "broken_lvl": broken_lvl, "mtf_list": mtf_list, "agree": agree,
+                 "against": against, "n_mtf": len(valid), "ema200": ema200_val})
+    return feats, info
+
+
+def score_prob(feats, model):
+    z = model.get("bias", 0.0)
+    for k in SCORE_FEATURES:
+        z += model["weights"].get(k, 0.0) * feats.get(k, 0.0)
+    z = max(-30, min(30, z))
+    return 1.0 / (1.0 + math.exp(-z))
+
+
+def outcome_after(rows, i, side, atr_val):
+    """1 — дошла до цели раньше стопа, 0 — стоп/не дошла за SCORE_HORIZON свечей, None — мало данных."""
+    entry = rows[i][4]
+    tp = entry + (SCORE_TP_ATR * atr_val if side == "LONG" else -SCORE_TP_ATR * atr_val)
+    sl = entry - (SCORE_SL_ATR * atr_val if side == "LONG" else -SCORE_SL_ATR * atr_val)
+    end = min(len(rows), i + 1 + SCORE_HORIZON)
+    for j in range(i + 1, end):
+        h, l = rows[j][2], rows[j][3]
+        if side == "LONG":
+            if l <= sl:
+                return 0
+            if h >= tp:
+                return 1
+        else:
+            if h >= sl:
+                return 0
+            if l <= tp:
+                return 1
+    if end - i - 1 < SCORE_HORIZON:
+        return None
+    return 0
+
+
+def mtf_intervals_for(tf):
+    tf = _norm_interval(tf)
+    if tf not in MTF_LADDER:
+        return ["60", "240", "D", "W"]
+    k = MTF_LADDER.index(tf)
+    res = [x for x in MTF_LADDER[k:] if x != "720" or tf == "720"]
+    return res
+
+
+def load_score_model():
+    m = load_json_file(SCORE_WEIGHTS_FILE, None)
+    if not m or "weights" not in m:
+        return dict(SCORE_DEFAULT_MODEL)
+    return m
+
+
+def fit_logistic(X, y, l2=0.05, iters=1500, lr=0.5):
+    n = len(X)
+    w = [0.0] * len(SCORE_FEATURES)
+    b = 0.0
+    for _ in range(iters):
+        gw = [0.0] * len(w)
+        gb = 0.0
+        for xi, yi in zip(X, y):
+            z = b + sum(wj * xj for wj, xj in zip(w, xi))
+            z = max(-30, min(30, z))
+            p = 1.0 / (1.0 + math.exp(-z))
+            e = p - yi
+            gb += e
+            for j in range(len(w)):
+                gw[j] += e * xi[j]
+        b -= lr * gb / n
+        for j in range(len(w)):
+            w[j] -= lr * (gw[j] / n + l2 * w[j])
+    return w, b
+
+
+def _bucket_report(probs, ys):
+    buckets = [("слабый (<45%)", 0, 0.45), ("средний (45–55%)", 0.45, 0.55), ("сильный (≥55%)", 0.55, 2)]
+    rep = {}
+    for name, lo, hi in buckets:
+        sel = [yy for pp, yy in zip(probs, ys) if lo <= pp < hi]
+        rep[name] = {"сигналов": len(sel),
+                     "отработало %": round(100.0 * sum(sel) / len(sel), 1) if sel else None}
+    return rep
+
+
+def _factor_report(samples):
+    def rate(sel):
+        return {"сигналов": len(sel), "отработало %": round(100.0 * sum(s["y"] for s in sel) / len(sel), 1) if sel else None}
+    return {
+        "все сигналы": rate(samples),
+        "упор в уровень": rate([s for s in samples if s["f"]["block"] == 1]),
+        "без упора": rate([s for s in samples if s["f"]["block"] == 0]),
+        "пробой уровня": rate([s for s in samples if s["f"]["broken"] == 1]),
+        "без пробоя": rate([s for s in samples if s["f"]["broken"] == 0]),
+        "старшие ТФ за": rate([s for s in samples if s["f"]["mtf"] > 0.3]),
+        "старшие ТФ против": rate([s for s in samples if s["f"]["mtf"] < -0.3]),
+        "по EMA200": rate([s for s in samples if s["f"]["ema200"] > 0]),
+        "против EMA200": rate([s for s in samples if s["f"]["ema200"] < 0]),
+        "запас хода ≥3 ATR": rate([s for s in samples if s["f"]["block_dist"] >= 0.5]),
+        "запас хода <3 ATR": rate([s for s in samples if s["f"]["block_dist"] < 0.5]),
+    }
+
+
+def collect_score_samples(coins=None, tfs=None, log=None):
+    coins = coins or SCORE_COINS
+    tfs = tfs or SCORE_TFS
+    samples = []
+    for sym in coins:
+        htf_cache_rows = {}
+        for tf in tfs:
+            beat("signal_score", "история " + sym + " " + tf)
+            rows = drop_unclosed(score_fetch_klines(sym, tf, SCORE_HISTORY_BARS.get(tf, 3000)), tf)
+            if len(rows) < 300:
+                if log is not None:
+                    log.append(sym + " " + tf + ": мало свечей (" + str(len(rows)) + ")")
+                continue
+            t0 = rows[0][0]
+            htfs = mtf_intervals_for(tf)
+            htf_data = {}
+            for h in htfs:
+                if h == tf:
+                    htf_data[h] = rows
+                    continue
+                need = int((rows[-1][0] - t0) / TF_MS[h]) + 260
+                if h not in htf_cache_rows or len(htf_cache_rows[h]) < need:
+                    htf_cache_rows[h] = score_fetch_klines(sym, h, min(need, 5000))
+                htf_data[h] = htf_cache_rows[h]
+            atr = rma_atr_series(rows)
+            ema200 = ema_series_any([r[4] for r in rows], 200)
+            ema_cache = {}
+            n_sig = 0
+            for i, side in strike_signals(rows):
+                if i < 210 or atr[i] is None:
+                    continue
+                t_ms = rows[i][0] + TF_MS[tf]
+                mtf_list = [(h, mtf_trend_at(htf_data[h], h, t_ms, ema_cache)) for h in htfs]
+                feats, _ = score_features(rows, i, side, atr[i], ema200[i], mtf_list)
+                if feats is None:
+                    continue
+                y = outcome_after(rows, i, side, atr[i])
+                if y is None:
+                    continue
+                samples.append({"t": t_ms, "sym": sym, "tf": tf, "side": side, "f": feats, "y": y})
+                n_sig += 1
+            if log is not None:
+                log.append(sym + " " + tf + ": свечей " + str(len(rows)) + ", сигналов " + str(n_sig))
+    samples.sort(key=lambda s: s["t"])
+    return samples
+
+
+def calibrate_signal_score():
+    """Бэктест Strike + подбор весов. Модель сохраняется, отчёт — внутри модели."""
+    if not score_lock.acquire(blocking=False):
+        return {"ошибка": "калибровка уже идёт"}
+    try:
+        log = []
+        samples = collect_score_samples(log=log)
+        if len(samples) < 150:
+            return {"ошибка": "мало сигналов для калибровки: " + str(len(samples)), "лог": log}
+        X = [[s["f"][k] for k in SCORE_FEATURES] for s in samples]
+        y = [s["y"] for s in samples]
+        cut = int(len(samples) * 0.7)
+        w_tr, b_tr = fit_logistic(X[:cut], y[:cut])
+        m_tr = {"weights": dict(zip(SCORE_FEATURES, w_tr)), "bias": b_tr}
+        test_probs = [score_prob(dict(zip(SCORE_FEATURES, x)), m_tr) for x in X[cut:]]
+        test_rep = _bucket_report(test_probs, y[cut:])
+        strong = test_rep["сильный (≥55%)"]["отработало %"]
+        weak = test_rep["слабый (<45%)"]["отработало %"]
+        works = (strong is not None and weak is not None and strong - weak >= 8
+                 and test_rep["сильный (≥55%)"]["сигналов"] >= 15 and test_rep["слабый (<45%)"]["сигналов"] >= 15)
+        w_all, b_all = fit_logistic(X, y)
+        model = {
+            "weights": {k: round(v, 4) for k, v in zip(SCORE_FEATURES, w_all)},
+            "bias": round(b_all, 4),
+            "calibrated": True,
+            "works_on_test": works,
+            "updated": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "report": {
+                "что считается отработкой": "+%.1f ATR раньше, чем -%.1f ATR, в пределах %d свечей" % (SCORE_TP_ATR, SCORE_SL_ATR, SCORE_HORIZON),
+                "сигналов всего": len(samples),
+                "факторы (вся история)": _factor_report(samples),
+                "проверка на последних 30% (модель их не видела)": test_rep,
+                "вывод": ("оценка разделяет сильные и слабые сигналы" if works
+                          else "на проверке оценка разделяет сигналы слабо — проценты ориентировочные"),
+                "лог": log,
+            },
+        }
+        save_json_file(SCORE_WEIGHTS_FILE, model)
+        return model
+    except Exception as e:
+        return {"ошибка": str(e)}
+    finally:
+        score_lock.release()
+
+
+def analyze_strike_signal(ticker, sig, tf):
+    """Анализ одного сигнала для сообщения. Возвращает (текст HTML, данные) или (None, None)."""
+    if sig not in ("LONG", "SHORT") or is_non_tradable(ticker):
+        return None, None
+    sym = to_bybit_symbol(ticker)
+    tf = _norm_interval(tf)
+    if tf not in TF_MS:
+        return None, None
+    rows = drop_unclosed(score_fetch_klines(sym, tf, 400), tf)
+    if len(rows) < 120:
+        return None, None
+    i = len(rows) - 1
+    t_ms = rows[i][0] + TF_MS[tf]
+    atr = rma_atr_series(rows)
+    ema200 = ema_series_any([r[4] for r in rows], 200)
+    mtf_list = []
+    cache = {}
+    for h in mtf_intervals_for(tf):
+        hr = rows if h == tf else score_fetch_klines(sym, h, 120)
+        mtf_list.append((h, mtf_trend_at(hr, h, t_ms, cache)))
+    feats, info = score_features(rows, i, sig, atr[i], ema200[i], mtf_list)
+    if feats is None:
+        return None, None
+    model = load_score_model()
+    p = score_prob(feats, model)
+    pct = int(round(p * 100))
+    if p >= 0.55:
+        grade, icon = "сильный", "&#128994;"      # 🟢
+    elif p >= 0.45:
+        grade, icon = "средний", "&#128993;"      # 🟡
+    else:
+        grade, icon = "слабый", "&#128308;"       # 🔴
+
+    c = info["price"]
+    lines = [icon + " <b>Вероятность отработки: " + str(pct) + "% (" + grade + ")</b>"]
+    word_dir = "вверх" if sig == "LONG" else "вниз"
+    if info.get("block_lvl"):
+        dist, lp, lname = info["block_lvl"]
+        where = "сверху" if lp > c else "снизу"
+        lines.append("&#9940; " + ("лонг" if sig == "LONG" else "шорт") + " прямо в " + lname + " " + fmt_price(lp)
+                     + " (" + where + ", " + "{:+.2f}".format((lp - c) / c * 100) + "%) — ждать пробоя " + word_dir)
+    if info.get("broken_lvl"):
+        lp, lname = info["broken_lvl"]
+        lines.append("&#9989; пробит " + lname + " " + fmt_price(lp) + " " + word_dir)
+    if info.get("room_lvl"):
+        dist, lp, lname = info["room_lvl"]
+        lines.append(("&#9989; " if dist >= 3 else "&#9888; ") + "запас хода до " + lname + " " + fmt_price(lp)
+                     + ": " + "{:.1f}".format(dist) + " ATR (" + "{:+.2f}".format((lp - c) / c * 100) + "%)")
+    elif not info.get("block_lvl"):
+        lines.append("&#9989; по ходу сделки уровней нет")
+    n = info.get("n_mtf", 0)
+    if n:
+        ag, ac = info["agree"], info["against"]
+        mark = "&#9989;" if ag > ac else ("&#9888;" if ag == ac else "&#10060;")
+        tfs_txt = " ".join(TF_SHORT.get(h, h) + ("&#8593;" if t == 1 else "&#8595;" if t == -1 else "&#8596;")
+                           for h, t in info["mtf_list"] if t is not None)
+        lines.append(mark + " старшие ТФ: " + str(ag) + " из " + str(n) + " " + word_dir + " (" + tfs_txt + ")")
+    if info.get("ema200"):
+        above = c > info["ema200"]
+        ok = (above and sig == "LONG") or (not above and sig == "SHORT")
+        lines.append(("&#9989; " if ok else "&#9888; ") + "цена " + ("выше" if above else "ниже") + " EMA200")
+    if not model.get("calibrated"):
+        lines.append("<i>веса пока стартовые, калибровка по истории идёт</i>")
+    elif not model.get("works_on_test", False):
+        lines.append("<i>оценка ориентировочная: на истории разделяет сигналы слабо</i>")
+    data = {"prob": round(p, 3), "features": feats}
+    return "\n".join(lines) + "\n", data
+
+
+def log_signal_score(ticker, sig, tf, price, data):
+    try:
+        with score_lock_log:
+            log = load_json_file(SCORE_LOG_FILE, [])
+            log.append({"ts": int(time.time() * 1000), "ticker": ticker, "signal": sig, "tf": str(tf),
+                        "price": f_price(price), "prob": data.get("prob"), "features": data.get("features")})
+            save_json_file(SCORE_LOG_FILE, log[-3000:])
+    except:
+        pass
+
+
+score_lock_log = threading.Lock()
+
+
+def live_score_stats():
+    """Как отработали реальные сигналы с оценкой (по свечам Bybit после сигнала)."""
+    log = load_json_file(SCORE_LOG_FILE, [])
+    res = []
+    for e in log:
+        try:
+            tf = _norm_interval(e["tf"])
+            sym = to_bybit_symbol(e["ticker"])
+            start = e["ts"] - 30 * TF_MS[tf]
+            rows = score_fetch_klines(sym, tf, 400, end_ms=e["ts"] + (SCORE_HORIZON + 5) * TF_MS[tf])
+            rows = drop_unclosed([r for r in rows if r[0] >= start], tf)
+            idx = None
+            for k, r in enumerate(rows):
+                if r[0] + TF_MS[tf] <= e["ts"]:
+                    idx = k
+            if idx is None:
+                continue
+            atr = rma_atr_series(rows)[idx]
+            if not atr:
+                continue
+            y = outcome_after(rows, idx, e["signal"], atr)
+            if y is not None:
+                res.append((e["prob"], y))
+        except:
+            continue
+    if not res:
+        return {"закрытых сигналов": 0}
+    return {"закрытых сигналов": len(res), "по оценке": _bucket_report([p for p, _ in res], [y for _, y in res])}
+
+
+def signal_score_loop():
+    """Калибровка при старте (если модели нет или она старая) и раз в SCORE_RECALIBRATE_DAYS дней."""
+    time.sleep(90)
+    while True:
+        try:
+            m = load_json_file(SCORE_WEIGHTS_FILE, None)
+            need = True
+            if m and m.get("updated"):
+                age = datetime.now(timezone.utc) - datetime.fromisoformat(m["updated"])
+                need = age > timedelta(days=SCORE_RECALIBRATE_DAYS)
+            if need:
+                calibrate_signal_score()
+            beat("signal_score")
+        except:
+            pass
+        time.sleep(3600)
+
+
+@app.route("/test_score")
+def test_score():
+    """Модель оценки сигналов и отчёт бэктеста. ?run=1 — пересчитать сейчас (в фоне, 3–10 минут).
+    ?live=1 — как отработали реальные сигналы с оценкой. ?ticker=BTCUSDT.P&signal=LONG&tf=60 — пробный анализ."""
+    body = {}
+    if request.args.get("run") == "1":
+        threading.Thread(target=calibrate_signal_score, daemon=True).start()
+        body["калибровка"] = "запущена, обновите страницу без ?run=1 через 5–10 минут"
+    if request.args.get("ticker"):
+        txt, data = analyze_strike_signal(request.args.get("ticker"), request.args.get("signal", "LONG").upper(),
+                                          request.args.get("tf", "60"))
+        body["пробный анализ"] = txt
+        body["данные"] = data
+    if request.args.get("live") == "1":
+        body["живые сигналы"] = live_score_stats()
+    body["модель"] = load_score_model()
+    return json.dumps(body, indent=2, ensure_ascii=False, default=str), 200, {"Content-Type": "application/json; charset=utf-8"}
+
+
+signal_score_thread = threading.Thread(target=signal_score_loop, daemon=True)
+signal_score_thread.start()
+
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 5000))
