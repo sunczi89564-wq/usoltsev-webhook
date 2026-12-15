@@ -912,7 +912,7 @@ def send_signal_group(signals, thread_id):
     signals_header = ""
     # Анализ сигналов Strike (уровни всех ТФ, пробои, MTF, EMA50/100, RSI, вердикт Claude) — параллельно
     try:
-        analyses = analyze_signals_parallel(signals)
+        analyses = analyze_signals_parallel(signals, thread_id)
     except Exception as e:
         print("analyze_signals_parallel error:", e)
         analyses = {}
@@ -4349,7 +4349,7 @@ if WHALES_ENABLED:
                       hour=dubai_to_utc_hour(WHALE_WEEKLY_HOUR_DUBAI), minute=WHALE_WEEKLY_MINUTE)
 
 # ═══════════════════════════════════════════════
-# АНАЛИЗ СИГНАЛА STRIKE (v4): уровни объёма всех ТФ, пробои, MTF, EMA50/100, RSI, вердикт Claude
+# АНАЛИЗ СИГНАЛА STRIKE (v5): структура (импульс/Фибо/зона входа), уровни объёма всех ТФ, MTF, EMA50/100, RSI, Claude
 # ═══════════════════════════════════════════════
 # Каждый сигнал Strike перед отправкой в Telegram проверяется по свечам Bybit:
 #   1) объёмные уровни (как в индикаторе Volume & Level: главный + до 3 пиков профиля за 100 свечей)
@@ -4359,7 +4359,11 @@ if WHALES_ENABLED:
 #      ложный пробой против сделки и возврат, отбой (касание и закрытие обратно);
 #   3) стоп за уровнем позади, цель — следующий уровень по ходу сделки;
 #   4) тренд на 5м/15м/1ч/4ч/1д/1н (EMA20/EMA50, как таблица MTF), EMA50/EMA100, RSI против своей средней;
-#   5) вероятность (логистическая регрессия на истории, отдельно по ТФ) + вердикт Claude.
+#   5) СТРУКТУРА: свинги по ATR, последний импульс в сторону сигнала, где мы в откате;
+#      зона входа = Фибо 0.5–0.618 импульса (+совпадение с объёмным уровнем/EMA), стоп за 0.786,
+#      цели: хай импульса, следующий уровень, 1.618. Если сигнал пришёл на вершине импульса —
+#      бот пишет «ждать отката» и сам следит за зоной (второе сообщение: вход / отмена / без отката);
+#   6) вероятность (логистическая регрессия на истории, отдельно по ТФ) + вердикт Claude по структуре.
 # «Отработка» = цена прошла +SCORE_TP_ATR·ATR раньше, чем -SCORE_SL_ATR·ATR (за SCORE_HORIZON свечей).
 # Логика торговли Дениса заложена в SCORE_CLAUDE_SYSTEM.
 
@@ -4377,7 +4381,7 @@ SCORE_BLOCK_ATR = 0.6            # уровень по ходу ближе эт�
 SCORE_BEHIND_ATR = 3.0           # уровень позади дальше этого — не учитываем как опору
 SCORE_TOUCH_ATR = 0.3            # допуск касания уровня
 SCORE_WEIGHTS_FILE = "signal_score_model.json"
-SCORE_WEIGHTS_FILE_VERSION = 4
+SCORE_WEIGHTS_FILE_VERSION = 5
 SCORE_LOG_FILE = "signal_score_log.json"
 SCORE_RECALIBRATE_DAYS = 7
 SCORE_HISTORY_BARS = {"15": 15000, "60": 5000, "720": 1000}   # 15м ~5 мес, 1ч ~7 мес, 12ч ~16 мес
@@ -4393,11 +4397,12 @@ LEVEL_LADDER = ["15", "60", "240", "720", "D", "W"]
 MAJOR_TFS = {"240", "720", "D", "W"}
 
 SCORE_FEATURES = ["block", "block_major", "extreme_block", "false_break", "rejection", "broken",
-                  "support_major", "room", "mtf", "ema50", "ema100", "rsi"]
+                  "support_major", "room", "mtf", "ema50", "ema100", "rsi", "chase", "in_zone", "confluence"]
 SCORE_DEFAULT_MODEL = {
     "weights": {"block": -0.5, "block_major": -0.4, "extreme_block": -0.2, "false_break": 0.5,
                 "rejection": 0.3, "broken": 0.2, "support_major": 0.2, "room": 0.3,
-                "mtf": 0.5, "ema50": 0.15, "ema100": 0.15, "rsi": 0.2},
+                "mtf": 0.5, "ema50": 0.15, "ema100": 0.15, "rsi": 0.2,
+                "chase": -0.2, "in_zone": 0.3, "confluence": 0.3},
     "bias": -0.1,
     "calibrated": False,
 }
@@ -4666,6 +4671,306 @@ def level_state(rows, i, lv, d, atr_val):
     return "behind"
 
 
+
+# ───────── Структура графика: свинги, импульс, Фибо, зона входа ─────────
+STRUCT_ZZ_ATR = 2.0          # разворот на столько ATR подтверждает свинг (зигзаг)
+STRUCT_MIN_IMPULSE_ATR = 2.5 # импульс меньше этого — не импульс
+STRUCT_ZONE = (0.5, 0.618)   # золотая зона отката
+STRUCT_STOP_FIB = 0.786      # стоп за этим уровнем отката
+STRUCT_CONFL_ATR = 0.25      # допуск совпадения уровня/EMA с зоной
+STRUCT_WATCH_BARS = 24       # сколько свечей ТФ сигнала бот следит за зоной
+STRUCT_PLANS_FILE = "signal_plans.json"
+
+
+def zigzag(rows, atr, k=STRUCT_ZZ_ATR):
+    """Свинги по ATR: список подтверждённых (idx, price, 'H'/'L').
+    Хай подтверждается, когда цена ушла от него вниз на k·ATR, лой — вверх на k·ATR."""
+    piv = []
+    d = 0
+    hi_i = lo_i = 0
+    for i in range(len(rows)):
+        h, l = rows[i][2], rows[i][3]
+        if d >= 0 and h >= rows[hi_i][2]:
+            hi_i = i
+        if d <= 0 and l <= rows[lo_i][3]:
+            lo_i = i
+        a = atr[i]
+        if not a:
+            continue
+        if d >= 0 and rows[hi_i][2] - l >= k * a and (d == 1 or hi_i > lo_i):
+            piv.append((hi_i, rows[hi_i][2], "H"))
+            d = -1
+            lo_i = min(range(hi_i, i + 1), key=lambda j: rows[j][3])
+        elif d <= 0 and h - rows[lo_i][3] >= k * a:
+            piv.append((lo_i, rows[lo_i][3], "L"))
+            d = 1
+            hi_i = max(range(lo_i, i + 1), key=lambda j: rows[j][2])
+    return piv
+
+
+def market_structure(rows, i, side, atr_val, atr_series, levels=None, emas=None):
+    """Где мы в структуре относительно последнего импульса в сторону сделки.
+    Возвращает dict или None, если импульса нет."""
+    d = 1 if side == "LONG" else -1
+    lo_b = max(0, i - 300)
+    sub = rows[lo_b:i + 1]
+    piv = zigzag(sub, atr_series[lo_b:i + 1])
+    want = "L" if d == 1 else "H"                 # начало импульса: свинг-лоу для лонга
+    starts = [p for p in piv if p[2] == want]
+    if not starts:
+        return None
+    s_idx, s_price, _ = starts[-1]
+    # если после последнего свинга цена ушла ещё дальше (новый лой/хай, не подтверждённый) — импульс от него
+    for j in range(s_idx, len(sub)):
+        v = sub[j][3] if d == 1 else sub[j][2]
+        if (v - s_price) * d < 0:
+            s_idx, s_price = j, v
+    # экстремум импульса — самая дальняя точка в сторону сделки после начала
+    best = None
+    for j in range(s_idx + 1, len(sub)):
+        v = sub[j][2] if d == 1 else sub[j][3]
+        if best is None or (v - best[1]) * d > 0:
+            best = (j, v)
+    if best is None:
+        return None
+    e_idx, e_price = best
+    rng = (e_price - s_price) * d
+    if rng < STRUCT_MIN_IMPULSE_ATR * atr_val:
+        return None
+    c = rows[i][4]
+    retr = (e_price - c) * d / rng                 # 0 — у вершины импульса, 1 — у его начала
+    fib = lambda f: e_price - d * f * rng          # уровень отката f
+    z_a, z_b = fib(STRUCT_ZONE[0]), fib(STRUCT_ZONE[1])
+    zone_lo, zone_hi = min(z_a, z_b), max(z_a, z_b)
+    stop = fib(STRUCT_STOP_FIB) - d * 0.2 * atr_val
+    if retr < 0.236:
+        state, state_txt = "chase", "цена у вершины импульса, вход сейчас — вдогонку"
+    elif retr < STRUCT_ZONE[0] - 0.05:
+        state, state_txt = "shallow", "неглубокий откат, до золотой зоны ещё не дошли"
+    elif retr <= STRUCT_ZONE[1] + 0.05:
+        state, state_txt = "zone", "цена в золотой зоне 0.5–0.618"
+    elif retr <= STRUCT_STOP_FIB:
+        state, state_txt = "deep", "глубокий откат 0.618–0.786, импульс под вопросом"
+    else:
+        state, state_txt = "broken", "откат глубже 0.786 — импульс сломан"
+    tol = STRUCT_CONFL_ATR * atr_val
+    confl = []
+    for lv in (levels or []):
+        if lv.get("kind") == "vol" and zone_lo - tol <= lv["p"] <= zone_hi + tol:
+            confl.append(lv)
+    ema_conf = [name for name, v in (emas or {}).items() if v and zone_lo - tol <= v <= zone_hi + tol]
+    # вход: в зоне/глубже — по текущей цене, иначе лимит на 0.5
+    entry = c if state in ("zone", "deep") else fib(STRUCT_ZONE[0])
+    t1 = e_price
+    targets = [("хай импульса" if d == 1 else "лой импульса", t1)]
+    beyond = sorted([lv for lv in (levels or []) if lv.get("kind") == "vol" and (lv["p"] - t1) * d > 0.3 * atr_val],
+                    key=lambda lv: (lv["p"] - t1) * d)
+    if beyond:
+        targets.append((level_name(beyond[0]), beyond[0]["p"]))
+    targets.append(("расширение 1.618", s_price + d * 1.618 * rng))
+    risk = (entry - stop) * d
+    rr = ((t1 - entry) * d / risk) if risk > 0 else None
+    # сценарий «продолжение импульсом»: закрытие за экстремумом импульса, стоп за 0.382
+    mom_trigger = e_price
+    mom_stop = fib(0.382) - d * 0.2 * atr_val
+    mom_target = beyond[0]["p"] if beyond else s_price + d * 1.618 * rng
+    if (mom_target - mom_trigger) * d < 0.5 * (mom_trigger - mom_stop) * d:
+        mom_target = s_price + d * 1.618 * rng
+    mom_target_name = level_name(beyond[0]) if beyond and mom_target == beyond[0]["p"] else "расширение 1.618"
+    m_risk = (mom_trigger - mom_stop) * d
+    mom_rr = ((mom_target - mom_trigger) * d / m_risk) if m_risk > 0 else None
+    # сила импульса: объём последних 3 свечей к среднему за 20 до них, тело последней свечи в ATR
+    vols = [r[5] for r in rows[max(0, i - 22):i - 2]]
+    vol_ratio = (sum(r[5] for r in rows[i - 2:i + 1]) / 3) / (sum(vols) / len(vols)) if vols and sum(vols) > 0 else None
+    body_atr = abs(rows[i][4] - rows[i][1]) / atr_val
+    strong = (vol_ratio or 0) >= 1.5 and body_atr >= 1.0 and (rows[i][4] - rows[i][1]) * d > 0
+    return {
+        "mom_trigger": mom_trigger, "mom_stop": mom_stop, "mom_target": mom_target,
+        "mom_target_name": mom_target_name, "mom_rr": mom_rr,
+        "vol_ratio": vol_ratio, "body_atr": body_atr, "strong": strong,
+        "d": d, "start": s_price, "start_idx": lo_b + s_idx, "end": e_price, "end_idx": lo_b + best[0],
+        "rng": rng, "rng_atr": rng / atr_val, "rng_pct": rng / s_price * 100, "retr": retr,
+        "state": state, "state_txt": state_txt, "zone_lo": zone_lo, "zone_hi": zone_hi,
+        "fib": {f: fib(f) for f in (0.236, 0.382, 0.5, 0.618, 0.786)},
+        "stop": stop, "entry": entry, "targets": targets, "rr": rr,
+        "confl": confl, "ema_conf": ema_conf, "pivots": [(lo_b + p[0], p[1], p[2]) for p in piv[-6:]],
+    }
+
+
+def _run_trade(rows, j0, entry, stop, target, d, horizon=SCORE_HORIZON):
+    """Сделка с входа на свече j0 (по её закрытию): R или None, если мало данных."""
+    risk = (entry - stop) * d
+    if risk <= 0:
+        return None
+    end = min(len(rows), j0 + 1 + horizon)
+    for j in range(j0 + 1, end):
+        h, l = rows[j][2], rows[j][3]
+        adv, fav = (l, h) if d == 1 else (h, l)
+        if (adv - stop) * d <= 0:
+            return -1.0
+        if (fav - target) * d >= 0:
+            return (target - entry) * d / risk
+    if end - j0 - 1 < horizon:
+        return None
+    return (rows[end - 1][4] - entry) * d / risk
+
+
+def simulate_plan(rows, i, st, mode="both", wait=STRUCT_WATCH_BARS):
+    """Бэктест плана по структуре. mode: zone — только откат в 0.5–0.618 (отбой: касание и закрытие в сторону сделки),
+    momentum — только закрытие за экстремумом импульса, both — что случится первым (так работает бот).
+    Возвращает (kind, R): kind = 'zone'/'momentum'/None (входа не было); (None, None) — мало данных."""
+    d = st["d"]
+    if st["state"] in ("zone", "deep") and mode in ("zone", "both"):
+        r = _run_trade(rows, i, rows[i][4], st["stop"], st["end"], d)
+        return ("zone", r) if r is not None else (None, None)
+    touched = False
+    for j in range(i + 1, min(len(rows), i + 1 + wait)):
+        o, h, l, c = rows[j][1], rows[j][2], rows[j][3], rows[j][4]
+        adv = l if d == 1 else h
+        if (c - st["stop"]) * d <= 0:
+            return None, 0.0                       # сломали структуру до входа
+        if mode in ("momentum", "both") and not touched and (c - st["mom_trigger"]) * d > 0:
+            r = _run_trade(rows, j, c, st["mom_stop"], st["mom_target"], d)
+            return ("momentum", r) if r is not None else (None, None)
+        if mode in ("zone", "both"):
+            if (adv - (st["zone_hi"] if d == 1 else st["zone_lo"])) * d <= 0:
+                touched = True
+            if touched and (c - (st["zone_lo"] if d == 1 else st["zone_hi"])) * d > 0 and (c - o) * d > 0:
+                r = _run_trade(rows, j, c, st["stop"], st["end"], d)
+                return ("zone", r) if r is not None else (None, None)
+    if i + wait >= len(rows):
+        return None, None
+    return None, 0.0
+
+
+def structure_text(st, sig, tf, fmtp, pct):
+    """Строки сообщения: структура и сценарии входа (продолжение импульсом / откат к Фибо)."""
+    word = "вверх" if st["d"] == 1 else "вниз"
+    tfs = TF_SHORT.get(tf, tf)
+    L = ["&#128208; <b>Структура " + tfs + ":</b> импульс " + word + " " + fmtp(st["start"]) + " → "
+         + fmtp(st["end"]) + " (" + "{:.1f}".format(st["rng_pct"]) + "%, " + "{:.1f}".format(st["rng_atr"]) + " ATR), "
+         + "откат " + "{:.0f}".format(st["retr"] * 100) + "%: " + st["state_txt"]]
+    force = []
+    if st.get("vol_ratio"):
+        force.append("объём ×" + "{:.1f}".format(st["vol_ratio"]) + " к среднему")
+    force.append("тело свечи " + "{:.1f}".format(st["body_atr"]) + " ATR")
+    L.append(("&#128293; Импульс сильный: " if st["strong"] else "&#128200; Импульс обычный: ") + ", ".join(force))
+    conf = [level_name(lv) + " " + fmtp(lv["p"]) for lv in st["confl"][:2]] + list(st["ema_conf"])
+    zone = fmtp(st["zone_lo"]) + "–" + fmtp(st["zone_hi"])
+    conf_txt = (" + " + ", ".join(conf) + " — совпадение") if conf else ""
+    tg = " · ".join(fmtp(p) + " (" + n + ")" for n, p in st["targets"][:2])
+    mom = ("&#127344; Продолжение импульсом: закрытие " + tfs + (" выше " if st["d"] == 1 else " ниже ")
+           + fmtp(st["mom_trigger"]) + " → вход, стоп " + fmtp(st["mom_stop"]) + " (за 0.382), цель "
+           + fmtp(st["mom_target"]) + " (" + st["mom_target_name"] + ")"
+           + (("  R:R " + "{:.1f}".format(st["mom_rr"])) if st["mom_rr"] else ""))
+    pull = ("&#127345; Откат: зона " + zone + " (Фибо 0.5–0.618" + conf_txt + ") → вход на отбое, стоп "
+            + fmtp(st["stop"]) + " (за 0.786), цели " + tg + (("  R:R " + "{:.1f}".format(st["rr"])) if st["rr"] else ""))
+    if st["state"] in ("chase", "shallow"):
+        L.append("&#127919; <b>Вход сейчас — вдогонку. Два сценария:</b>")
+        L += ([mom, pull] if st["strong"] else [pull, mom])
+    elif st["state"] == "zone":
+        L.append("&#127919; <b>Цена уже в зоне отката " + zone + "</b> (Фибо 0.5–0.618" + conf_txt + "): вход на отбое, стоп "
+                 + fmtp(st["stop"]) + ", цели " + tg)
+    elif st["state"] == "deep":
+        L.append("&#9888; Откат глубокий (0.618–0.786): вход возможен, но импульс под вопросом; стоп " + fmtp(st["stop"]))
+    else:
+        L.append("&#10060; Импульс сломан (откат глубже 0.786) — по этой структуре не входить")
+    return L
+
+
+def register_plan(ticker, sig, tf, st, thread_id):
+    """Запоминаем план «ждать отката в зону» — бот сам пришлёт сообщение, когда цена туда придёт."""
+    try:
+        with score_lock_log:
+            plans = load_json_file(STRUCT_PLANS_FILE, [])
+            now_ms = int(time.time() * 1000)
+            plans = [p for p in plans if p.get("expires", 0) > now_ms]
+            plans.append({"ticker": ticker, "signal": sig, "tf": tf, "thread_id": thread_id,
+                          "created": now_ms, "expires": now_ms + STRUCT_WATCH_BARS * TF_MS[tf],
+                          "zone_lo": st["zone_lo"], "zone_hi": st["zone_hi"], "stop": st["stop"],
+                          "t1": st["end"], "targets": st["targets"], "d": st["d"], "entry": st["fib"][0.5],
+                          "mom_trigger": st["mom_trigger"], "mom_stop": st["mom_stop"], "mom_target": st["mom_target"],
+                          "mom_target_name": st["mom_target_name"]})
+            save_json_file(STRUCT_PLANS_FILE, plans[-200:])
+    except Exception as e:
+        print("register_plan error:", e)
+
+
+def check_plans_once():
+    """Проверка планов: цена дошла до зоны и отбилась → «вход»; ушла за стоп → «отмена»;
+    ушла к цели без отката → «без отката»."""
+    with score_lock_log:
+        plans = load_json_file(STRUCT_PLANS_FILE, [])
+    if not plans:
+        return
+    now_ms = int(time.time() * 1000)
+    keep = []
+    for p in plans:
+        try:
+            if p.get("expires", 0) <= now_ms:
+                continue
+            tf = p["tf"]
+            sym = to_bybit_symbol(p["ticker"])
+            rows = drop_unclosed(score_fetch_klines(sym, tf, 60), tf)
+            rows = [r for r in rows if r[0] >= p["created"] - TF_MS[tf] + 1 and r[0] + TF_MS[tf] > p["created"]]
+            d = p["d"]
+            msg = None
+            touched = False
+            for r in rows:
+                o, h, l, c = r[1], r[2], r[3], r[4]
+                adv, fav = (l, h) if d == 1 else (h, l)
+                if (c - p["stop"]) * d <= 0:
+                    msg = ("&#10060; <b>План отменён — " + p["ticker"] + "</b> " + ("ЛОНГ" if d == 1 else "ШОРТ")
+                           + " · Strike " + TF_SHORT.get(tf, tf) + "\nЗакрытие за стопом " + fmt_price(p["stop"])
+                           + " (глубже 0.786) — импульс сломан.")
+                    break
+                if not touched and (c - p.get("mom_trigger", p["t1"])) * d > 0:
+                    mt = p.get("mom_target")
+                    risk = (c - p.get("mom_stop", p["stop"])) * d
+                    rr = ((mt - c) * d / risk) if (mt and risk > 0) else None
+                    msg = ("&#128640; <b>Продолжение импульсом — " + p["ticker"] + "</b> " + ("ЛОНГ" if d == 1 else "ШОРТ")
+                           + " · Strike " + TF_SHORT.get(tf, tf) + "\nЗакрытие " + ("выше" if d == 1 else "ниже") + " "
+                           + fmt_price(p.get("mom_trigger", p["t1"])) + " без отката ($" + fmt_price(c) + ").\n&#128721; Стоп "
+                           + fmt_price(p.get("mom_stop", p["stop"])) + " (за 0.382)"
+                           + (("  &#127937; Цель " + fmt_price(mt) + " (" + p.get("mom_target_name", "") + ")") if mt else "")
+                           + (("  R:R " + "{:.1f}".format(rr)) if rr else ""))
+                    break
+                if (adv - p["zone_hi" if d == 1 else "zone_lo"]) * d <= 0:
+                    touched = True
+                if touched and (c - (p["zone_lo"] if d == 1 else p["zone_hi"])) * d > 0 and (c - o) * d > 0:
+                    risk = (c - p["stop"]) * d
+                    rr = ((p["t1"] - c) * d / risk) if risk > 0 else None
+                    tg = " · ".join(fmt_price(t[1]) + " (" + t[0] + ")" for t in p["targets"][:3])
+                    msg = ("&#9989; <b>Цена в зоне входа — " + p["ticker"] + "</b> " + ("ЛОНГ" if d == 1 else "ШОРТ")
+                           + " · Strike " + TF_SHORT.get(tf, tf) + "\nКоснулась зоны " + fmt_price(p["zone_lo"]) + "–"
+                           + fmt_price(p["zone_hi"]) + " и закрылась " + ("вверх" if d == 1 else "вниз")
+                           + " ($" + fmt_price(c) + ").\n&#128721; Стоп " + fmt_price(p["stop"]) + "  &#127937; Цели: " + tg
+                           + (("  R:R " + "{:.1f}".format(rr)) if rr else ""))
+                    break
+            if msg:
+                send_telegram(msg + "\n------------------------------\n<i>Usoltsev Signals</i>", p.get("thread_id"))
+                continue
+            keep.append(p)
+        except Exception as e:
+            print("check_plans error:", e)
+            keep.append(p)
+    with score_lock_log:
+        cur = load_json_file(STRUCT_PLANS_FILE, [])
+        new_ones = [p for p in cur if p.get("created", 0) > max([q.get("created", 0) for q in plans] or [0])]
+        save_json_file(STRUCT_PLANS_FILE, keep + new_ones)
+
+
+def plan_watch_loop():
+    time.sleep(120)
+    while True:
+        try:
+            beat("signal_plans")
+            check_plans_once()
+        except Exception as e:
+            print("plan_watch_loop error:", e)
+        time.sleep(60)
+
+
 def score_features(rows, i, side, atr_val, preps, sig_tf, t_ms, closes_ind):
     """Все факторы сигнала на свече i ТФ сигнала. closes_ind — индикаторы ТФ сигнала (EMA, RSI)."""
     c = rows[i][4]
@@ -4711,6 +5016,8 @@ def score_features(rows, i, side, atr_val, preps, sig_tf, t_ms, closes_ind):
     if rsi is not None and rsi_ma is not None:
         rsi_f = 1.0 if (rsi - rsi_ma) * d > 0 else -1.0
 
+    struct = market_structure(rows, i, side, atr_val, closes_ind["atr"], levels,
+                              {"EMA50": e50, "EMA100": e100})
     feats = {
         "block": 1.0 if blocks else 0.0,
         "block_major": 1.0 if any(is_major(lv) for lv in blocks) else 0.0,
@@ -4724,6 +5031,9 @@ def score_features(rows, i, side, atr_val, preps, sig_tf, t_ms, closes_ind):
         "ema50": side_of(e50),
         "ema100": side_of(e100),
         "rsi": rsi_f,
+        "chase": 1.0 if struct and struct["state"] == "chase" else 0.0,
+        "in_zone": 1.0 if struct and struct["state"] == "zone" else 0.0,
+        "confluence": 1.0 if struct and (struct["confl"] or struct["ema_conf"]) else 0.0,
     }
     # стоп — за ближайшим опорным уровнем позади (или 1.5 ATR), цель — следующий уровень по ходу
     stop_lv = supports[0] if supports else (behind[0] if behind else None)
@@ -4737,14 +5047,14 @@ def score_features(rows, i, side, atr_val, preps, sig_tf, t_ms, closes_ind):
                  "targets": targets, "stop": stop, "stop_lv": stop_lv, "target": target, "target_lv": target_lv,
                  "rr": rr, "room": room, "mtf_list": mtf_list, "agree": agree, "against": against,
                  "n_mtf": len(valid), "e50": e50, "e100": e100, "e200": e200, "ema200_side": side_of(e200),
-                 "rsi": rsi, "rsi_ma": rsi_ma})
+                 "rsi": rsi, "rsi_ma": rsi_ma, "struct": struct})
     return feats, info
 
 
 def indicators_for(rows):
     closes = [r[4] for r in rows]
     rsi = rsi_series_any(closes, 14)
-    return {"e50": ema_series_any(closes, 50), "e100": ema_series_any(closes, 100),
+    return {"atr": rma_atr_series(rows), "e50": ema_series_any(closes, 50), "e100": ema_series_any(closes, 100),
             "e200": ema_series_any(closes, 200), "rsi": rsi, "rsi_ma": sma_series_any(rsi, 14)}
 
 
@@ -4908,13 +5218,64 @@ def collect_score_samples(coins=None, tfs=None, log=None):
                     continue
                 near = finfo["blocks"][0]["dist"] if finfo["blocks"] else (
                     finfo["targets"][0]["dist"] if finfo["targets"] else None)
+                stc = finfo.get("struct")
+                ok = stc and stc["state"] != "broken"
+                zone = simulate_plan(rows, i, stc, "zone") if ok else None
+                mom = simulate_plan(rows, i, stc, "momentum") if ok else None
+                both = simulate_plan(rows, i, stc, "both") if ok else None
                 samples.append({"t": t_ms, "sym": sym, "tf": tf, "side": side, "f": feats, "y": y,
-                                "near": near, "e200": finfo["ema200_side"]})
+                                "near": near, "e200": finfo["ema200_side"],
+                                "state": stc["state"] if stc else "none",
+                                "zone": zone, "mom": mom, "both": both, "strong": bool(stc and stc["strong"]),
+                                "confl": bool(stc and (stc["confl"] or stc["ema_conf"]))})
                 n_sig += 1
             if log is not None:
                 log.append(sym + " " + tf + ": свечей " + str(len(rows)) + ", сигналов " + str(n_sig))
     samples.sort(key=lambda s: s["t"])
     return samples
+
+
+def _strategy_report(samples):
+    """Сравнение входов: по сигналу (±1.5 ATR) / откат в 0.5–0.618 / продолжение импульсом / план бота (что первым)."""
+    def sig_stats(sel):
+        if not sel:
+            return {"сигналов": 0}
+        w = sum(s["y"] for s in sel)
+        return {"сигналов": len(sel), "винрейт %": round(100.0 * w / len(sel), 1),
+                "средний R": round((2.0 * w - len(sel)) / len(sel), 3)}
+    def plan_stats(sel, key):
+        z = [s for s in sel if s.get(key) and s[key][1] is not None]
+        if not z:
+            return {"сигналов": 0}
+        trades = [s[key] for s in z if s[key][0]]
+        rs = [t[1] for t in trades]
+        out = {"сигналов": len(z), "был вход %": round(100.0 * len(trades) / len(z), 1), "сделок": len(trades),
+               "винрейт %": round(100.0 * sum(1 for r in rs if r > 0) / len(rs), 1) if rs else None,
+               "средний R на сделку": round(sum(rs) / len(rs), 3) if rs else None}
+        if key == "both" and trades:
+            out["из них откат / импульс"] = "%d / %d" % (sum(1 for t in trades if t[0] == "zone"),
+                                                         sum(1 for t in trades if t[0] == "momentum"))
+        return out
+    imp = [s for s in samples if s.get("state") not in (None, "none", "broken")]
+    by_state = {}
+    for k, name in [("chase", "у вершины импульса"), ("shallow", "неглубокий откат"),
+                    ("zone", "в зоне"), ("deep", "глубокий откат")]:
+        sel = [s for s in imp if s["state"] == k]
+        by_state[name] = {"по сигналу": sig_stats(sel), "план бота": plan_stats(sel, "both")}
+    return {
+        "вход по сигналу (все)": sig_stats(samples),
+        "вход по сигналу (есть импульс)": sig_stats(imp),
+        "откат в 0.5–0.618 и отбой": plan_stats(imp, "zone"),
+        "откат, есть совпадение с уровнем/EMA": plan_stats([s for s in imp if s.get("confl")], "zone"),
+        "откат, без совпадения": plan_stats([s for s in imp if not s.get("confl")], "zone"),
+        "продолжение импульсом (закрытие за хаем)": plan_stats(imp, "mom"),
+        "продолжение, импульс сильный (объём ×1.5+)": plan_stats([s for s in imp if s.get("strong")], "mom"),
+        "продолжение, импульс обычный": plan_stats([s for s in imp if not s.get("strong")], "mom"),
+        "план бота: что случится первым": plan_stats(imp, "both"),
+        "по положению в структуре": by_state,
+        "импульс сломан (откат >0.786)": sig_stats([s for s in samples if s.get("state") == "broken"]),
+        "импульса нет": sig_stats([s for s in samples if s.get("state") == "none"]),
+    }
 
 
 def _fit_and_report(samples):
@@ -4937,6 +5298,7 @@ def _fit_and_report(samples):
         "works_on_test": works,
         "report": {
             "сигналов всего": len(samples),
+            "стратегии входа": _strategy_report(samples),
             "факторы (вся история)": _factor_report(samples),
             "проверка на последних 30% (модель их не видела)": test_rep,
             "вывод": ("оценка разделяет сильные и слабые сигналы" if works
@@ -4981,25 +5343,31 @@ def calibrate_signal_score():
 
 # ───────── Claude: вердикт по сигналу ─────────
 SCORE_CLAUDE_SYSTEM = (
-    "Ты — помощник трейдера криптофьючерсов. На вход — сигнал индикатора Strike (смена тренда канала, "
-    "свеча закрыта) и рыночные данные. Оцени, стоит ли входить ПРЯМО СЕЙЧАС.\n"
-    "Логика трейдера, по которой надо судить:\n"
-    "1) Не входить прямо в объёмный уровень (особенно главный и уровни старших ТФ), пока он не пробит. "
-    "Шорт прямо в уровень снизу / лонг прямо в уровень сверху — слабо: ждать пробоя и закрытия за уровнем.\n"
-    "2) Сильно: пробой уровня в сторону сделки с закреплением; ложный пробой против сделки и возврат за уровень; "
-    "отбой (ретест) от уровня. Уровень позади — опора, стоп ставится за ним.\n"
-    "3) Цена ходит от уровня к уровню: цель — следующий объёмный уровень по ходу сделки. "
-    "Если до него слишком близко относительно стопа — сделка невыгодна.\n"
-    "4) Согласие ТФ из таблицы (5м, 15м, 1ч, 4ч, 1д, 1н) усиливает сигнал, против — ослабляет; "
-    "старшие ТФ важнее младших.\n"
-    "5) RSI ниже своей средней подтверждает шорт, выше — лонг.\n"
-    "6) Ориентир тренда — EMA50 и EMA100 (EMA200 вторична).\n"
-    "Статистика бэктеста дана для калибровки: не будь увереннее, чем позволяют данные.\n"
-    "Ответ строго в 4 строках, по-русски, без markdown:\n"
-    "ВЕРДИКТ: ВХОДИТЬ или ЖДАТЬ или ПРОПУСТИТЬ\n"
+    "Ты — опытный трейдер криптофьючерсов и разбираешь сигнал индикатора Strike (смена тренда канала, свеча закрыта). "
+    "Сигнал Strike означает «тренд сменился», а НЕ «входить сейчас». Твоя задача — понять структуру графика "
+    "и сказать, ГДЕ вход, где стоп и что отменяет идею.\n"
+    "Как думать (логика трейдера, которому ты помогаешь):\n"
+    "1) Структура: найди импульс в сторону сигнала и где цена сейчас относительно него. Если сигнал пришёл "
+    "на вершине импульсной свечи — вход прямо сейчас вдогонку, стоп получается далеко. Дальше два равноправных "
+    "сценария, выбирай по признакам, а не по шаблону: (А) продолжение импульсом — сильный импульс (объём выше "
+    "среднего, большие тела, пробит значимый уровень, старшие ТФ за) часто идёт дальше без отката: вход на "
+    "закрытии за экстремумом импульса, стоп за 0.382; (Б) откат в золотую зону Фибо 0.5–0.618 импульса, особенно "
+    "если там же объёмный уровень (любого ТФ) или EMA — совпадение: вход на отбое, стоп за 0.786. "
+    "Фибо — одно из возможных условий, а не обязательное. Откат глубже 0.786 — импульс сломан.\n"
+    "2) Уровни объёма: не входить прямо в непробитый уровень (особенно главный и старших ТФ). Ложный пробой "
+    "против сделки и возврат, отбой/ретест уровня, пробой с закреплением — сильные аргументы. Цена ходит от "
+    "уровня к уровню: цели — хай импульса, следующий объёмный уровень, расширение 1.272/1.618.\n"
+    "3) Контекст: согласие ТФ таблицы (5м…1н; старшие важнее), RSI относительно своей средней "
+    "(ниже — за шорт, выше — за лонг), EMA50/EMA100 как ориентир тренда; структура 1ч как фон.\n"
+    "4) Думай сам: если видишь в свечах то, чего нет в подсказках (двойное дно/вершина, слом структуры, "
+    "поглощение, затухание объёма), используй это. Подсказки бота могут ошибаться — проверяй по свечам.\n"
+    "5) Статистика бэктеста дана для калибровки — не будь увереннее, чем позволяют данные.\n"
+    "Ответ строго в 5 строках, по-русски, без markdown, с конкретными ценами:\n"
+    "ВЕРДИКТ: ВХОДИТЬ СЕЙЧАС или ЖДАТЬ ПРОБОЯ или ЖДАТЬ ОТКАТА или ПРОПУСТИТЬ\n"
     "УВЕРЕННОСТЬ: число 0-100%\n"
-    "ПОЧЕМУ: одно-два коротких предложения с конкретными уровнями\n"
-    "УСЛОВИЕ: при ЖДАТЬ — что должно случиться для входа (например закрытие 15м ниже X); иначе «—»"
+    "ПЛАН: какой сценарий вероятнее и почему; вход (цена или зона), стоп, 1–2 цели\n"
+    "ПОЧЕМУ: одно-два коротких предложения о структуре\n"
+    "ОТМЕНА: что ломает идею (например закрытие 15м ниже X)"
 )
 
 
@@ -5012,7 +5380,28 @@ def _fmt_rows_compact(rows, n):
     return "\n".join(out)
 
 
-def build_claude_signal_prompt(ticker, sig, tf, info, prob, model, rows, rows_1h):
+def _struct_prompt_lines(st, name):
+    if not st:
+        return [name + ": явного импульса в сторону сделки нет"]
+    fib = st["fib"]
+    return [
+        name + ": импульс %s → %s (%.1f%%, %.1f ATR), откат сейчас %.0f%% — %s" % (
+            fmt_price(st["start"]), fmt_price(st["end"]), st["rng_pct"], st["rng_atr"], st["retr"] * 100, st["state_txt"]),
+        "  Фибо отката: 0.236=%s 0.382=%s 0.5=%s 0.618=%s 0.786=%s; зона входа %s–%s; стоп за 0.786: %s" % (
+            fmt_price(fib[0.236]), fmt_price(fib[0.382]), fmt_price(fib[0.5]), fmt_price(fib[0.618]),
+            fmt_price(fib[0.786]), fmt_price(st["zone_lo"]), fmt_price(st["zone_hi"]), fmt_price(st["stop"])),
+        "  Совпадения в зоне: " + (", ".join([level_name(lv) + " " + fmt_price(lv["p"]) for lv in st["confl"]]
+                                             + st["ema_conf"]) or "нет"),
+        "  Цели после отката: " + ", ".join(n + " " + fmt_price(p) for n, p in st["targets"]),
+        "  Сценарий продолжения: закрытие за %s, стоп за 0.382 %s, цель %s (%s)" % (
+            fmt_price(st["mom_trigger"]), fmt_price(st["mom_stop"]), fmt_price(st["mom_target"]), st["mom_target_name"]),
+        "  Сила импульса: объём последних 3 свечей ×%s к среднему, тело последней свечи %.1f ATR" % (
+            ("%.1f" % st["vol_ratio"]) if st.get("vol_ratio") else "—", st["body_atr"]),
+        "  Последние свинги: " + ", ".join(t + " " + fmt_price(p) for _, p, t in st["pivots"]),
+    ]
+
+
+def build_claude_signal_prompt(ticker, sig, tf, info, prob, model, rows, rows_1h, st_1h):
     c = info["price"]
     pct = lambda p: "{:+.2f}%".format((p - c) / c * 100)
     st_ru = {"ahead": "по ходу сделки, не пробит", "false_break": "ложный пробой против сделки и возврат",
@@ -5030,62 +5419,72 @@ def build_claude_signal_prompt(ticker, sig, tf, info, prob, model, rows, rows_1h
     fr = rep.get("факторы (вся история)", {})
     stats = []
     for k in ["все сигналы", "упор в главный/старший уровень", "без упора", "ложный пробой против сделки и возврат",
-              "отбой от уровня", "пробой уровня в сторону сделки", "ТФ за (больше половины)", "ТФ против"]:
+              "ТФ за (больше половины)", "ТФ против"]:
         if k in fr and fr[k].get("сигналов"):
             stats.append("%s: %s%% из %s" % (k, fr[k]["отработало %"], fr[k]["сигналов"]))
+    strat = rep.get("стратегии входа", {})
+    for k in ["вход по сигналу (есть импульс)", "откат в 0.5–0.618 и отбой", "откат, есть совпадение с уровнем/EMA",
+              "продолжение импульсом (закрытие за хаем)", "продолжение, импульс сильный (объём ×1.5+)"]:
+        v = strat.get(k)
+        if v and v.get("сигналов"):
+            stats.append(k + ": " + ", ".join("%s %s" % (kk, vv) for kk, vv in v.items()))
     parts = [
         "Сигнал: %s %s, ТФ %s, цена %s, ATR %s" % (sig, ticker, TF_SHORT.get(tf, tf), fmt_price(c), fmt_price(info["atr"])),
-        "Уровни (сверху вниз; расстояние в ATR со знаком: + по ходу сделки, − позади):",
+        "СТРУКТУРА:",
+    ] + _struct_prompt_lines(info.get("struct"), "ТФ сигнала " + TF_SHORT.get(tf, tf)) + (
+        _struct_prompt_lines(st_1h, "1ч (фон)") if tf != "60" else []) + [
+        "Уровни объёма (сверху вниз; расстояние в ATR: + по ходу сделки, − позади):",
         "\n".join(lv_lines) or "нет",
-        "Предварительно: стоп %s (%s), цель %s, R:R %s" % (
-            fmt_price(info["stop"]), pct(info["stop"]),
-            (fmt_price(info["target"]) + " (" + pct(info["target"]) + ")") if info["target"] else "следующего уровня нет",
-            ("%.1f" % info["rr"]) if info["rr"] else "—"),
         "Тренды ТФ (EMA20/EMA50): " + mtf,
         "Цена относительно EMA50: %s; EMA100: %s; EMA200: %s" % (ema(info["e50"]), ema(info["e100"]), ema(info["e200"])),
         "RSI14: %s, его средняя: %s" % ("%.1f" % info["rsi"] if info["rsi"] is not None else "—",
                                         "%.1f" % info["rsi_ma"] if info["rsi_ma"] is not None else "—"),
-        "Формула бота: вероятность отработки %d%% (отработка = +%.1f ATR раньше −%.1f ATR)" % (round(prob * 100), SCORE_TP_ATR, SCORE_SL_ATR),
+        "Формула бота: похожие сигналы отрабатывали в %d%% (отработка = +%.1f ATR раньше −%.1f ATR)" % (
+            round(prob * 100), SCORE_TP_ATR, SCORE_SL_ATR),
         "Бэктест этого ТФ: " + ("; ".join(stats) if stats else "ещё нет"),
-        "Последние 30 свечей ТФ сигнала (UTC):",
-        _fmt_rows_compact(rows, 30),
+        "Последние 40 свечей ТФ сигнала (UTC):",
+        _fmt_rows_compact(rows, 40),
     ]
     if rows_1h and tf != "60":
-        parts += ["Последние 24 свечи 1ч (UTC):", _fmt_rows_compact(rows_1h, 24)]
+        parts += ["Последние 30 свечей 1ч (UTC):", _fmt_rows_compact(rows_1h, 30)]
     return "\n".join(parts)
 
 
 def ask_claude_signal(prompt):
-    """Вердикт Claude: (verdict, confidence, why, condition) или None."""
+    """Вердикт Claude: dict(verdict, conf, plan, why, cancel) или None."""
     if not SCORE_CLAUDE_ENABLED:
         return None
     text, err = call_claude_opus(SCORE_CLAUDE_SYSTEM, prompt, max_tokens=SCORE_CLAUDE_MAX_TOKENS)
     if not text:
         print("ask_claude_signal error:", err)
         return None
-    res = {"verdict": None, "conf": None, "why": "", "cond": ""}
+    res = {"verdict": None, "conf": None, "plan": "", "why": "", "cancel": ""}
     for line in text.splitlines():
         s = line.strip()
         u = s.upper()
+        val = s.split(":", 1)[-1].strip() if ":" in s else ""
         if u.startswith("ВЕРДИКТ"):
-            for v in ("ВХОДИТЬ", "ЖДАТЬ", "ПРОПУСТИТЬ"):
+            for v, key in (("ПРОПУСТ", "ПРОПУСТИТЬ"), ("ПРОБО", "ЖДАТЬ ПРОБОЯ"), ("ЖДАТЬ", "ЖДАТЬ ОТКАТА"),
+                           ("ВХОДИТЬ", "ВХОДИТЬ СЕЙЧАС")):
                 if v in u:
-                    res["verdict"] = v
+                    res["verdict"] = key
                     break
         elif u.startswith("УВЕРЕННОСТЬ"):
             m = re.search(r"(\d{1,3})", s)
             if m:
                 res["conf"] = int(m.group(1))
+        elif u.startswith("ПЛАН"):
+            res["plan"] = val
         elif u.startswith("ПОЧЕМУ"):
-            res["why"] = s.split(":", 1)[-1].strip()
-        elif u.startswith("УСЛОВИЕ"):
-            res["cond"] = s.split(":", 1)[-1].strip()
+            res["why"] = val
+        elif u.startswith("ОТМЕНА"):
+            res["cancel"] = val
     if not res["verdict"]:
         return None
     return res
 
 
-def analyze_strike_signal(ticker, sig, tf):
+def analyze_strike_signal(ticker, sig, tf, thread_id=None, register=False):
     """Анализ одного сигнала для сообщения. Возвращает (текст HTML, данные) или (None, None)."""
     if sig not in ("LONG", "SHORT") or is_non_tradable(ticker):
         return None, None
@@ -5101,87 +5500,103 @@ def analyze_strike_signal(ticker, sig, tf):
     preps = {tf: prep_tf(rows, tf)}
     for h in set(MTF_TABLE_TFS + level_tfs_for(tf)):
         if h != tf:
-            preps[h] = prep_tf(drop_unclosed(score_fetch_klines(sym, h, 150), h), h)
-    atr = rma_atr_series(rows)
-    feats, info = score_features(rows, i, sig, atr[i], preps, tf, t_ms, indicators_for(rows))
+            preps[h] = prep_tf(drop_unclosed(score_fetch_klines(sym, h, 300 if h == "60" else 150), h), h)
+    ind = indicators_for(rows)
+    atr = ind["atr"]
+    feats, info = score_features(rows, i, sig, atr[i], preps, tf, t_ms, ind)
     if feats is None:
         return None, None
+    # структура 1ч как фон (для 15м сигнала)
+    st_1h = None
+    rows_1h = preps.get("60", {}).get("rows") if preps.get("60") else None
+    if rows_1h and tf != "60" and len(rows_1h) > 60:
+        a1 = rma_atr_series(rows_1h)
+        st_1h = market_structure(rows_1h, len(rows_1h) - 1, sig, a1[-1], a1, info["levels"])
     model = load_score_model(tf)
     p = score_prob(feats, model)
-    pct_v = int(round(p * 100))
-    grade, icon = (("сильный", "&#128994;") if p >= 0.55 else
-                   ("средний", "&#128993;") if p >= 0.45 else ("слабый", "&#128308;"))
     c = info["price"]
     pct = lambda x: "{:+.2f}%".format((x - c) / c * 100)
+    fp = lambda x: fmt_price(x)
     up_word = "вверх" if sig == "LONG" else "вниз"
     against_word = "вниз" if sig == "LONG" else "вверх"
-    side_word = "над" if sig == "LONG" else "под"   # «возврат под уровень»
+    side_word = "над" if sig == "LONG" else "под"
+    st = info.get("struct")
 
-    lines = [icon + " <b>Вероятность отработки: " + str(pct_v) + "% (" + grade + ")</b>"]
-    for lv in info["fb"][:2]:
-        lines.append("&#9989; ложный пробой " + against_word + " и возврат " + side_word + " уровень: " + level_name(lv)
-                     + " " + fmt_price(lv["p"]) + " (" + pct(lv["p"]) + ")")
-    for lv in info["rj"][:2]:
-        lines.append("&#9989; отбой от уровня: " + level_name(lv) + " " + fmt_price(lv["p"]) + " (" + pct(lv["p"]) + ")")
-    for lv in info["br"][:2]:
-        lines.append("&#9989; пробит " + up_word + ": " + level_name(lv) + " " + fmt_price(lv["p"]) + " (" + pct(lv["p"]) + ")")
+    lines = []
+    # 1) структура и план — главное
+    if st:
+        lines += structure_text(st, sig, tf, fp, pct)
+    else:
+        lines.append("&#128208; Структура " + TF_SHORT.get(tf, tf) + ": явного импульса " + up_word
+                     + " нет (меньше " + str(STRUCT_MIN_IMPULSE_ATR) + " ATR) — сигнал без опоры на структуру")
+    if st_1h:
+        lines.append("&#128336; 1ч: импульс " + fp(st_1h["start"]) + " → " + fp(st_1h["end"]) + ", откат "
+                     + "{:.0f}".format(st_1h["retr"] * 100) + "% (" + st_1h["state_txt"] + ")")
+    # 2) уровни
+    for lv in info["fb"][:1]:
+        lines.append("&#9989; ложный пробой " + against_word + " и возврат: " + level_name(lv)
+                     + " " + fp(lv["p"]) + " (" + pct(lv["p"]) + ")")
+    for lv in info["rj"][:1]:
+        lines.append("&#9989; отбой от уровня: " + level_name(lv) + " " + fp(lv["p"]) + " (" + pct(lv["p"]) + ")")
+    for lv in info["br"][:1]:
+        lines.append("&#9989; пробит " + up_word + ": " + level_name(lv) + " " + fp(lv["p"]) + " (" + pct(lv["p"]) + ")")
     for lv in info["blocks"][:2]:
         lines.append("&#9940; " + ("лонг" if sig == "LONG" else "шорт") + " прямо в уровень: " + level_name(lv) + " "
-                     + fmt_price(lv["p"]) + " (" + pct(lv["p"]) + "), ждать пробоя " + up_word)
+                     + fp(lv["p"]) + " (" + pct(lv["p"]) + "), ждать пробоя " + up_word)
     for lv in info["ext_blocks"][:1]:
-        lines.append("&#9888; рядом по ходу сделки: " + level_name(lv) + " " + fmt_price(lv["p"]) + " (" + pct(lv["p"]) + ")")
-    if not (info["fb"] or info["rj"] or info["br"] or info["blocks"]):
-        lines.append("&#9898; у уровней ничего не происходило")
-    tgt = ("&#127919; Цель: " + level_name(info["target_lv"]) + " " + fmt_price(info["target"]) + " (" + pct(info["target"]) + ")"
-           if info["target_lv"] else "&#127919; Цель: следующего уровня нет")
-    stp = "&#128721; Стоп: " + fmt_price(info["stop"]) + " (" + pct(info["stop"]) + ")" + (
-        ", за уровнем: " + level_name(info["stop_lv"]) if info["stop_lv"] else ", 1.5 ATR")
-    lines.append(tgt + "  " + stp + ("  R:R " + "{:.1f}".format(info["rr"]) if info["rr"] else ""))
-    n = info["n_mtf"]
-    if n:
-        ag, ac = info["agree"], info["against"]
-        mark = "&#9989;" if ag > ac else ("&#9888;" if ag == ac else "&#10060;")
-        tfs_txt = " ".join(TF_SHORT[h] + ("&#8593;" if t == 1 else "&#8595;" if t == -1 else "&#8596;")
-                           for h, t in info["mtf_list"] if t is not None)
-        lines.append(mark + " ТФ: " + str(ag) + " из " + str(n) + " " + up_word + " (" + tfs_txt + ")")
+        lines.append("&#9888; рядом по ходу сделки: " + level_name(lv) + " " + fp(lv["p"]) + " (" + pct(lv["p"]) + ")")
+    # 3) контекст одной строкой
+    ctx = []
+    if info["n_mtf"]:
+        ctx.append("ТФ " + str(info["agree"]) + "/" + str(info["n_mtf"]) + " " + up_word + " ("
+                   + " ".join(TF_SHORT[h] + ("&#8593;" if t == 1 else "&#8595;" if t == -1 else "&#8596;")
+                              for h, t in info["mtf_list"] if t is not None) + ")")
     if info["e50"] and info["e100"]:
         s50, s100 = feats["ema50"], feats["ema100"]
-        if s50 > 0 and s100 > 0:
-            lines.append("&#9989; цена " + ("выше" if sig == "LONG" else "ниже") + " EMA50 и EMA100")
-        elif s50 < 0 and s100 < 0:
-            lines.append("&#10060; цена " + ("ниже" if sig == "LONG" else "выше") + " EMA50 и EMA100")
-        else:
-            lines.append("&#9888; цена между EMA50 и EMA100")
+        ctx.append("EMA50/100 " + ("за" if s50 > 0 and s100 > 0 else "против" if s50 < 0 and s100 < 0 else "между"))
     if info["rsi"] is not None and info["rsi_ma"] is not None:
-        ok = feats["rsi"] > 0
-        lines.append(("&#9989; " if ok else "&#9888; ") + "RSI " + "{:.0f}".format(info["rsi"]) + " "
-                     + ("выше" if info["rsi"] > info["rsi_ma"] else "ниже") + " средней " + "{:.0f}".format(info["rsi_ma"]))
+        ctx.append("RSI " + "{:.0f}".format(info["rsi"]) + (" &gt; " if info["rsi"] > info["rsi_ma"] else " &lt; ")
+                   + "средней " + "{:.0f}".format(info["rsi_ma"]) + (" ✓" if feats["rsi"] > 0 else ""))
+    if ctx:
+        good = (info["agree"] > info["against"]) if info["n_mtf"] else False
+        lines.append(("&#9989; " if good else "&#9888; ") + "; ".join(ctx))
 
-    # вердикт Claude
+    # 4) Claude
     verdict = None
     try:
-        rows_1h = preps.get("60", {}).get("rows") if preps.get("60") else None
-        prompt = build_claude_signal_prompt(ticker, sig, tf, info, p, model, rows, rows_1h)
+        prompt = build_claude_signal_prompt(ticker, sig, tf, info, p, model, rows, rows_1h, st_1h)
         verdict = ask_claude_signal(prompt)
     except Exception as e:
         print("claude verdict error:", e)
     if verdict:
-        v_icon = {"ВХОДИТЬ": "&#9989;", "ЖДАТЬ": "&#9203;", "ПРОПУСТИТЬ": "&#10060;"}[verdict["verdict"]]
+        v_icon = {"ВХОДИТЬ СЕЙЧАС": "&#9989;", "ЖДАТЬ ПРОБОЯ": "&#128640;", "ЖДАТЬ ОТКАТА": "&#9203;",
+                  "ПРОПУСТИТЬ": "&#10060;"}[verdict["verdict"]]
         line = "&#129302; <b>Claude: " + v_icon + " " + verdict["verdict"] + "</b>"
         if verdict["conf"] is not None:
             line += " (" + str(verdict["conf"]) + "%)"
         lines.append(line)
+        if verdict["plan"]:
+            lines.append("&#128221; " + html_escape(verdict["plan"]))
         if verdict["why"]:
             lines.append("<i>" + html_escape(verdict["why"]) + "</i>")
-        if verdict["verdict"] == "ЖДАТЬ" and verdict["cond"] and verdict["cond"] != "—":
-            lines.append("&#128073; " + html_escape(verdict["cond"]))
-    if not model.get("calibrated"):
-        lines.append("<i>веса пока стартовые, калибровка по истории идёт</i>")
-    elif not model.get("works_on_test", False):
-        lines.append("<i>% ориентировочный: на истории формула разделяет сигналы слабо</i>")
+        if verdict["cancel"]:
+            lines.append("&#10006; Отмена: " + html_escape(verdict["cancel"]))
+    # 5) слежение за зоной
+    if register and st and st["state"] in ("chase", "shallow"):
+        register_plan(ticker, sig, tf, st, thread_id)
+        lines.append("&#128276; Слежу " + str(STRUCT_WATCH_BARS) + " свечей " + TF_SHORT.get(tf, tf)
+                     + ": напишу, какой сценарий сработал (пробой " + fp(st["mom_trigger"]) + " или отбой от зоны "
+                     + fp(st["zone_lo"]) + "–" + fp(st["zone_hi"]) + ") или что идея сломалась")
+    # 6) статистика мелко
+    pct_v = int(round(p * 100))
+    note = "" if model.get("calibrated") else ", веса стартовые"
+    if model.get("calibrated") and not model.get("works_on_test", False):
+        note = ", ориентир слабый"
+    lines.append("<i>Похожие сигналы на истории: " + str(pct_v) + "%" + note + "</i>")
     data = {"prob": round(p, 3), "features": feats, "verdict": verdict["verdict"] if verdict else None,
-            "verdict_conf": verdict["conf"] if verdict else None,
-            "stop": info["stop"], "target": info["target"]}
+            "verdict_conf": verdict["conf"] if verdict else None, "state": st["state"] if st else "none",
+            "zone": [st["zone_lo"], st["zone_hi"]] if st else None, "stop": st["stop"] if st else info["stop"],
+            "target": st["end"] if st else info["target"]}
     return "\n".join(lines) + "\n", data
 
 
@@ -5253,7 +5668,7 @@ def signal_score_loop():
         time.sleep(3600)
 
 
-def analyze_signals_parallel(signals):
+def analyze_signals_parallel(signals, thread_id=None):
     """Анализ всех сигналов Strike пакета параллельно (Claude отвечает до ~30 с на сигнал)."""
     out = {}
     jobs = {}
@@ -5261,7 +5676,7 @@ def analyze_signals_parallel(signals):
         for k, s in enumerate(signals):
             if signal_src(s) == "ST" and not is_market_ticker(s.get("ticker", "")):
                 jobs[k] = ex.submit(analyze_strike_signal, s.get("ticker", ""), s.get("signal", ""),
-                                    str(s.get("tf", "60")))
+                                    str(s.get("tf", "60")), thread_id, True)
         for k, fut in jobs.items():
             try:
                 out[k] = fut.result(timeout=150)
@@ -5294,6 +5709,8 @@ def test_score():
 
 signal_score_thread = threading.Thread(target=signal_score_loop, daemon=True)
 signal_score_thread.start()
+plan_watch_thread = threading.Thread(target=plan_watch_loop, daemon=True)
+plan_watch_thread.start()
 
 
 if __name__ == "__main__":
