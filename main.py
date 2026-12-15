@@ -910,12 +910,13 @@ def process_buffer():
 def send_signal_group(signals, thread_id):
     line = "------------------------------"
     signals_header = ""
-    # Анализ сигналов Strike (уровни всех ТФ, пробои, MTF, EMA50/100, RSI, вердикт Claude) — параллельно
+    # Анализ пакета Strike: общая картина (BTC, синхронность, новости) + по 2–3 строки на монету + Claude
     try:
-        analyses = analyze_signals_parallel(signals, thread_id)
+        pack = analyze_pack(signals)
     except Exception as e:
-        print("analyze_signals_parallel error:", e)
-        analyses = {}
+        print("analyze_pack error:", e)
+        pack = {"head": [], "per": {}}
+    analyses = pack["per"]
     for s_idx, s in enumerate(signals):
         sig    = s.get("signal", "")
         ticker = s.get("ticker", "")
@@ -963,11 +964,12 @@ def send_signal_group(signals, thread_id):
         if is_sv:
             signals_header += "Отбой от канала + UT Bot + MACD + разворот RSI.\n"
         if is_st:
-            signals_header += "Strike: смена тренда канала (свеча закрыта).\n"
             an_text, an_data = analyses.get(s_idx, (None, None))
             if an_text:
-                signals_header += an_text + ("\n" if len(signals) > 1 else "")
-                log_signal_score(ticker, sig, sig_tf, price, an_data)
+                signals_header += an_text
+                log_signal_score(ticker, sig, sig_tf, price, {k: v for k, v in an_data.items() if k != "claude_ctx"})
+            if len(signals) > 1 and s_idx < len(signals) - 1:
+                signals_header += "\n"
 
         # USDT.D — инверсный индикатор: рост доминации стейблов = давление на крипту
         if "USDT.D" in ticker.upper():
@@ -997,10 +999,12 @@ def send_signal_group(signals, thread_id):
         process_return_signal(ticker, sig, price, journal_tf)
 
     signal_count = len(signals)
+    head_txt = ("\n".join(pack["head"]) + "\n" + line + "\n") if pack.get("head") else ""
     if signal_count > 1:
         text = (
             "&#9889; <b>ПАКЕТ СИГНАЛОВ (" + str(signal_count) + ")</b>\n"
             + line + "\n"
+            + head_txt
             + signals_header
             + line + "\n"
             + "<i>Usoltsev Signals</i>"
@@ -1008,11 +1012,12 @@ def send_signal_group(signals, thread_id):
     else:
         text = (
             signals_header
+            + (line + "\n" + "\n".join(pack["head"]) + "\n" if pack.get("head") else "")
             + line + "\n"
             + "<i>Usoltsev Signals</i>"
         )
-    # с анализом сообщение может быть длиннее лимита Telegram — режем по строкам
-    send_telegram_long(text, thread_id)
+    # пакет — всегда ОДНО сообщение (при перерасходе лимита убираем второстепенные строки)
+    send_telegram(fit_telegram(text), thread_id)
 
 # ═══════════════════════════════════════════════
 # ФОРМАТИРОВАНИЕ
@@ -4349,7 +4354,7 @@ if WHALES_ENABLED:
                       hour=dubai_to_utc_hour(WHALE_WEEKLY_HOUR_DUBAI), minute=WHALE_WEEKLY_MINUTE)
 
 # ═══════════════════════════════════════════════
-# АНАЛИЗ СИГНАЛА STRIKE (v5): структура (импульс/Фибо/зона входа), уровни объёма всех ТФ, MTF, EMA50/100, RSI, Claude
+# АНАЛИЗ СИГНАЛА STRIKE (v6): структура (импульс/Фибо/зона входа), уровни объёма всех ТФ, MTF, EMA50/100, RSI, Claude
 # ═══════════════════════════════════════════════
 # Каждый сигнал Strike перед отправкой в Telegram проверяется по свечам Bybit:
 #   1) объёмные уровни (как в индикаторе Volume & Level: главный + до 3 пиков профиля за 100 свечей)
@@ -4381,7 +4386,7 @@ SCORE_BLOCK_ATR = 0.6            # уровень по ходу ближе эт�
 SCORE_BEHIND_ATR = 3.0           # уровень позади дальше этого — не учитываем как опору
 SCORE_TOUCH_ATR = 0.3            # допуск касания уровня
 SCORE_WEIGHTS_FILE = "signal_score_model.json"
-SCORE_WEIGHTS_FILE_VERSION = 5
+SCORE_WEIGHTS_FILE_VERSION = 5   # v6 не меняет факторы — модель v5 подходит
 SCORE_LOG_FILE = "signal_score_log.json"
 SCORE_RECALIBRATE_DAYS = 7
 SCORE_HISTORY_BARS = {"15": 15000, "60": 5000, "720": 1000}   # 15м ~5 мес, 1ч ~7 мес, 12ч ~16 мес
@@ -5485,7 +5490,8 @@ def ask_claude_signal(prompt):
 
 
 def analyze_strike_signal(ticker, sig, tf, thread_id=None, register=False):
-    """Анализ одного сигнала для сообщения. Возвращает (текст HTML, данные) или (None, None)."""
+    """Анализ одного сигнала: компактные строки для сообщения (2–3), данные для журнала
+    и блок для общего запроса к Claude. Возвращает (текст HTML, данные) или (None, None)."""
     if sig not in ("LONG", "SHORT") or is_non_tradable(ticker):
         return None, None
     sym = to_bybit_symbol(ticker)
@@ -5506,7 +5512,6 @@ def analyze_strike_signal(ticker, sig, tf, thread_id=None, register=False):
     feats, info = score_features(rows, i, sig, atr[i], preps, tf, t_ms, ind)
     if feats is None:
         return None, None
-    # структура 1ч как фон (для 15м сигнала)
     st_1h = None
     rows_1h = preps.get("60", {}).get("rows") if preps.get("60") else None
     if rows_1h and tf != "60" and len(rows_1h) > 60:
@@ -5515,89 +5520,230 @@ def analyze_strike_signal(ticker, sig, tf, thread_id=None, register=False):
     model = load_score_model(tf)
     p = score_prob(feats, model)
     c = info["price"]
-    pct = lambda x: "{:+.2f}%".format((x - c) / c * 100)
+    pct = lambda x: "{:+.1f}%".format((x - c) / c * 100)
     fp = lambda x: fmt_price(x)
     up_word = "вверх" if sig == "LONG" else "вниз"
     against_word = "вниз" if sig == "LONG" else "вверх"
-    side_word = "над" if sig == "LONG" else "под"
     st = info.get("struct")
 
-    lines = []
-    # 1) структура и план — главное
-    if st:
-        lines += structure_text(st, sig, tf, fp, pct)
-    else:
-        lines.append("&#128208; Структура " + TF_SHORT.get(tf, tf) + ": явного импульса " + up_word
-                     + " нет (меньше " + str(STRUCT_MIN_IMPULSE_ATR) + " ATR) — сигнал без опоры на структуру")
-    if st_1h:
-        lines.append("&#128336; 1ч: импульс " + fp(st_1h["start"]) + " → " + fp(st_1h["end"]) + ", откат "
-                     + "{:.0f}".format(st_1h["retr"] * 100) + "% (" + st_1h["state_txt"] + ")")
-    # 2) уровни
+    # строка 1 — главное по уровням (упор важнее всего)
+    key = []
+    for lv in info["blocks"][:1]:
+        key.append("&#9940; прямо в " + level_name(lv) + " " + fp(lv["p"]) + " (" + pct(lv["p"]) + "), ждать пробоя")
     for lv in info["fb"][:1]:
-        lines.append("&#9989; ложный пробой " + against_word + " и возврат: " + level_name(lv)
-                     + " " + fp(lv["p"]) + " (" + pct(lv["p"]) + ")")
-    for lv in info["rj"][:1]:
-        lines.append("&#9989; отбой от уровня: " + level_name(lv) + " " + fp(lv["p"]) + " (" + pct(lv["p"]) + ")")
+        key.append("&#9989; ложный пробой " + against_word + " и возврат: " + level_name(lv) + " " + fp(lv["p"]))
     for lv in info["br"][:1]:
-        lines.append("&#9989; пробит " + up_word + ": " + level_name(lv) + " " + fp(lv["p"]) + " (" + pct(lv["p"]) + ")")
-    for lv in info["blocks"][:2]:
-        lines.append("&#9940; " + ("лонг" if sig == "LONG" else "шорт") + " прямо в уровень: " + level_name(lv) + " "
-                     + fp(lv["p"]) + " (" + pct(lv["p"]) + "), ждать пробоя " + up_word)
-    for lv in info["ext_blocks"][:1]:
-        lines.append("&#9888; рядом по ходу сделки: " + level_name(lv) + " " + fp(lv["p"]) + " (" + pct(lv["p"]) + ")")
-    # 3) контекст одной строкой
+        if len(key) < 2:
+            key.append("&#9989; пробит " + level_name(lv) + " " + fp(lv["p"]))
+    for lv in info["rj"][:1]:
+        if len(key) < 2:
+            key.append("&#9989; отбой от " + level_name(lv) + " " + fp(lv["p"]))
+    if not key:
+        key.append("&#9898; у уровней ничего значимого")
+    lines = [" · ".join(key)]
+    # строка 2 — контекст и ориентиры
     ctx = []
     if info["n_mtf"]:
-        ctx.append("ТФ " + str(info["agree"]) + "/" + str(info["n_mtf"]) + " " + up_word + " ("
-                   + " ".join(TF_SHORT[h] + ("&#8593;" if t == 1 else "&#8595;" if t == -1 else "&#8596;")
-                              for h, t in info["mtf_list"] if t is not None) + ")")
+        ctx.append("ТФ " + str(info["agree"]) + "/" + str(info["n_mtf"]) + (" &#8593;" if sig == "LONG" else " &#8595;"))
     if info["e50"] and info["e100"]:
         s50, s100 = feats["ema50"], feats["ema100"]
-        ctx.append("EMA50/100 " + ("за" if s50 > 0 and s100 > 0 else "против" if s50 < 0 and s100 < 0 else "между"))
+        ctx.append("EMA " + ("за" if s50 > 0 and s100 > 0 else "против" if s50 < 0 and s100 < 0 else "между"))
     if info["rsi"] is not None and info["rsi_ma"] is not None:
-        ctx.append("RSI " + "{:.0f}".format(info["rsi"]) + (" &gt; " if info["rsi"] > info["rsi_ma"] else " &lt; ")
-                   + "средней " + "{:.0f}".format(info["rsi_ma"]) + (" ✓" if feats["rsi"] > 0 else ""))
-    if ctx:
-        good = (info["agree"] > info["against"]) if info["n_mtf"] else False
-        lines.append(("&#9989; " if good else "&#9888; ") + "; ".join(ctx))
-
-    # 4) Claude
-    verdict = None
-    try:
-        prompt = build_claude_signal_prompt(ticker, sig, tf, info, p, model, rows, rows_1h, st_1h)
-        verdict = ask_claude_signal(prompt)
-    except Exception as e:
-        print("claude verdict error:", e)
-    if verdict:
-        v_icon = {"ВХОДИТЬ СЕЙЧАС": "&#9989;", "ЖДАТЬ ПРОБОЯ": "&#128640;", "ЖДАТЬ ОТКАТА": "&#9203;",
-                  "ПРОПУСТИТЬ": "&#10060;"}[verdict["verdict"]]
-        line = "&#129302; <b>Claude: " + v_icon + " " + verdict["verdict"] + "</b>"
-        if verdict["conf"] is not None:
-            line += " (" + str(verdict["conf"]) + "%)"
-        lines.append(line)
-        if verdict["plan"]:
-            lines.append("&#128221; " + html_escape(verdict["plan"]))
-        if verdict["why"]:
-            lines.append("<i>" + html_escape(verdict["why"]) + "</i>")
-        if verdict["cancel"]:
-            lines.append("&#10006; Отмена: " + html_escape(verdict["cancel"]))
-    # 5) слежение за зоной
-    if register and st and st["state"] in ("chase", "shallow"):
-        register_plan(ticker, sig, tf, st, thread_id)
-        lines.append("&#128276; Слежу " + str(STRUCT_WATCH_BARS) + " свечей " + TF_SHORT.get(tf, tf)
-                     + ": напишу, какой сценарий сработал (пробой " + fp(st["mom_trigger"]) + " или отбой от зоны "
-                     + fp(st["zone_lo"]) + "–" + fp(st["zone_hi"]) + ") или что идея сломалась")
-    # 6) статистика мелко
-    pct_v = int(round(p * 100))
-    note = "" if model.get("calibrated") else ", веса стартовые"
-    if model.get("calibrated") and not model.get("works_on_test", False):
-        note = ", ориентир слабый"
-    lines.append("<i>Похожие сигналы на истории: " + str(pct_v) + "%" + note + "</i>")
-    data = {"prob": round(p, 3), "features": feats, "verdict": verdict["verdict"] if verdict else None,
-            "verdict_conf": verdict["conf"] if verdict else None, "state": st["state"] if st else "none",
-            "zone": [st["zone_lo"], st["zone_hi"]] if st else None, "stop": st["stop"] if st else info["stop"],
-            "target": st["end"] if st else info["target"]}
+        ctx.append("RSI " + ("за" if feats["rsi"] > 0 else "против"))
+    if info["target"]:
+        ctx.append("&#127919; " + fp(info["target"]) + " (" + pct(info["target"]) + ")")
+    ctx.append("&#128721; " + fp(info["stop"]) + " (" + pct(info["stop"]) + ")")
+    lines.append(" · ".join(ctx))
+    # строка 3 — только если вход явно вдогонку (растянутая свеча / далеко от импульса)
+    extended = bool(st and st["state"] == "chase" and (st["body_atr"] >= 2.0 or st["rng_atr"] >= 5.0))
+    if extended:
+        lines.append("&#9888; вдогонку (свеча " + "{:.1f}".format(st["body_atr"]) + " ATR, импульс "
+                     + "{:.1f}".format(st["rng_atr"]) + " ATR): лучше откат к " + fp(st["zone_lo"]) + "–" + fp(st["zone_hi"])
+                     + " или закрытие за " + fp(st["mom_trigger"]))
+    # блок для общего запроса к Claude
+    lv_txt = []
+    st_ru = {"ahead": "по ходу, не пробит", "false_break": "ложный пробой против сделки и возврат",
+             "broken": "пробит в сторону сделки", "rejection": "отбой", "behind": "позади"}
+    for lv in sorted(info["levels"], key=lambda x: abs(x["dist"]))[:6]:
+        lv_txt.append("%s %s (%s, %.1f ATR, %s)" % (level_name(lv), fp(lv["p"]), pct(lv["p"]), lv["dist"],
+                                                    st_ru.get(lv["state"], lv["state"])))
+    mtf = " ".join(TF_SHORT[h] + ":" + ({1: "UP", -1: "DOWN", 0: "FLAT"}.get(t, "—")) for h, t in info["mtf_list"])
+    claude_ctx = "\n".join([
+        "%s %s %s, цена %s, ATR %s" % (sig, ticker, TF_SHORT.get(tf, tf), fp(c), fp(info["atr"])),
+        "  Уровни рядом: " + "; ".join(lv_txt),
+        "  ТФ: " + mtf + "; EMA50 " + (("выше" if c > info["e50"] else "ниже") if info["e50"] else "—")
+        + ", EMA100 " + (("выше" if c > info["e100"] else "ниже") if info["e100"] else "—")
+        + "; RSI %s / средняя %s" % ("%.0f" % info["rsi"] if info["rsi"] is not None else "—",
+                                     "%.0f" % info["rsi_ma"] if info["rsi_ma"] is not None else "—"),
+        "  " + ("\n  ".join(_struct_prompt_lines(st, "Структура " + TF_SHORT.get(tf, tf))[:2])),
+        ("  " + _struct_prompt_lines(st_1h, "1ч")[0]) if (tf != "60") else "",
+        "  Последние 12 свечей:\n" + "\n".join("    " + x for x in _fmt_rows_compact(rows, 12).splitlines()),
+        "  Похожие сигналы на истории: %d%%" % round(p * 100),
+    ])
+    data = {"prob": round(p, 3), "features": feats, "state": st["state"] if st else "none",
+            "stop": info["stop"], "target": info["target"], "claude_ctx": claude_ctx, "side": sig,
+            "ticker": ticker, "tf": tf}
     return "\n".join(lines) + "\n", data
+
+
+# ───────── Общая картина пакета + один запрос к Claude на весь пакет ─────────
+PACK_NEWS_MAX_AGE_H = 3
+
+def _btc_change_lines():
+    """BTC: изменение за 1ч / 4ч / 24ч по свечам Bybit."""
+    rows = score_fetch_klines("BTCUSDT", "60", 30)
+    if len(rows) < 25:
+        return None
+    c = rows[-1][4]
+    ch = lambda n: (c / rows[-1 - n][4] - 1) * 100
+    return {"price": c, "1h": ch(1), "4h": ch(4), "24h": ch(24)}
+
+
+def _fresh_news(max_age_h=PACK_NEWS_MAX_AGE_H):
+    try:
+        ctx = get_btc_news_context()
+    except Exception as e:
+        print("pack news error:", e)
+        return [], ""
+    out = []
+    for ln in (ctx.get("crypto") or []) + (ctx.get("macro") or []):
+        m = re.match(r"\[(<1ч|\d+)ч? назад", ln)
+        if not m:
+            continue
+        age = 0 if m.group(1) == "<1ч" else int(m.group(1))
+        if age <= max_age_h:
+            out.append((age, ln))
+    out.sort(key=lambda x: x[0])
+    return [ln for _, ln in out[:8]], ctx.get("fng") or ""
+
+
+SCORE_PACK_SYSTEM = (
+    "Ты — опытный трейдер криптофьючерсов. Пришёл пакет сигналов индикатора Strike (смена тренда канала, "
+    "свеча закрыта) — часто сразу по нескольким монетам. Твоя задача — ДУМАТЬ, а не пересказывать факты:\n"
+    "1) Сначала общая картина: если много монет развернулись одновременно в одну сторону — это движение всего "
+    "рынка (BTC, макро, новости), а не отдельных монет. Найди вероятную причину: свежие новости/макро за последние "
+    "часы, движение BTC, начало сессии. Если причины не видно — так и скажи. Оцени, импульс устойчивый или это "
+    "всплеск, который откатят.\n"
+    "2) Потом по каждой монете — короткий вердикт с учётом общей картины и её уровней: не входить прямо в "
+    "непробитый объёмный уровень (особенно главный/старших ТФ); ложный пробой с возвратом, пробой с закреплением, "
+    "отбой — сильные аргументы; цена ходит от уровня к уровню; согласие ТФ (старшие важнее), RSI к своей средней, "
+    "EMA50/100. Вход вдогонку после растянутой свечи — плохо, тогда скажи где лучше (откат к уровню/зоне или "
+    "пробой хая). Если монета просто следует за BTC — скажи, что торговать её смысла не больше, чем BTC.\n"
+    "Подсказки бота могут ошибаться — проверяй по свечам. Статистика бэктеста — для калибровки уверенности.\n"
+    "Ответ строго в формате, по-русски, без markdown, коротко:\n"
+    "ОБЩЕЕ: 2–3 предложения: что происходит на рынке и почему (с конкретикой)\n"
+    "1: ВХОДИТЬ или ЖДАТЬ или ПРОПУСТИТЬ — одна строка: почему и при каком условии (цены)\n"
+    "2: ... (по одной строке на каждый сигнал, в том же порядке)"
+)
+
+
+def analyze_pack(signals):
+    """Анализ пакета: по каждому сигналу Strike — компактные строки; сверху — общая картина
+    (синхронность, BTC, свежие новости) и вывод Claude; вердикт Claude по каждому сигналу.
+    Возвращает {"head": [строки], "per": {idx: (text, data)}}."""
+    per = {}
+    jobs = {}
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        for k, s in enumerate(signals):
+            if signal_src(s) == "ST" and not is_market_ticker(s.get("ticker", "")):
+                jobs[k] = ex.submit(analyze_strike_signal, s.get("ticker", ""), s.get("signal", ""),
+                                    str(s.get("tf", "60")))
+        f_btc = ex.submit(_btc_change_lines)
+        f_news = ex.submit(_fresh_news)
+        for k, fut in jobs.items():
+            try:
+                txt, data = fut.result(timeout=120)
+                if txt:
+                    per[k] = (txt, data)
+            except Exception as e:
+                print("analyze_strike_signal error:", e)
+        try:
+            btc = f_btc.result(timeout=30)
+        except Exception:
+            btc = None
+        try:
+            news, fng = f_news.result(timeout=60)
+        except Exception:
+            news, fng = [], ""
+    head = []
+    st_sigs = [s for s in signals if signal_src(s) == "ST"]
+    # направление «для крипты»: USDT.D инверсный (шорт USDT.D = рост крипты)
+    def crypto_dir(s):
+        d = 1 if s.get("signal") == "LONG" else -1 if s.get("signal") == "SHORT" else 0
+        return -d if "USDT.D" in str(s.get("ticker", "")).upper() else d
+    n_long = sum(1 for s in st_sigs if crypto_dir(s) == 1)
+    n_short = sum(1 for s in st_sigs if crypto_dir(s) == -1)
+    mk = []
+    if btc:
+        mk.append("BTC 1ч {:+.1f}% · 4ч {:+.1f}% · 24ч {:+.1f}%".format(btc["1h"], btc["4h"], btc["24h"]))
+    if len(st_sigs) > 1:
+        if n_long and n_short:
+            mk.append("пакет смешанный: " + str(n_long) + " за рост / " + str(n_short) + " за падение крипты")
+        else:
+            mk.append("все " + str(len(st_sigs)) + " за " + ("рост" if n_long else "падение")
+                      + " крипты — движение рынка, не отдельных монет")
+    if mk:
+        head.append("&#127760; " + " · ".join(mk))
+    if news:
+        m0 = re.match(r"\[([^,\]]+),\s*([^\]]+)\]\s*(.*)$", news[0])
+        title = re.sub(r"\s+—.*$", "", m0.group(3) if m0 else news[0])
+        src = (m0.group(2) + ", " + m0.group(1).replace(" назад", "")) if m0 else ""
+        head.append("&#128240; " + html_escape(title[:140]) + ((" <i>(" + html_escape(src) + ")</i>") if src else ""))
+
+    # один запрос к Claude на весь пакет
+    order = [k for k in sorted(per)]
+    if SCORE_CLAUDE_ENABLED and order:
+        try:
+            parts = []
+            if btc:
+                parts.append("BTC: цена %s, 1ч %+.2f%%, 4ч %+.2f%%, 24ч %+.2f%%" % (fmt_price(btc["price"]), btc["1h"], btc["4h"], btc["24h"]))
+            parts.append("Сигналов в пакете: %d (за рост крипты %d, за падение %d; USDT.D инверсный)" % (len(st_sigs), n_long, n_short))
+            if fng:
+                parts.append("Индекс страха/жадности: " + str(fng))
+            parts.append("Свежие новости (до %d ч):\n" % PACK_NEWS_MAX_AGE_H + ("\n".join(news) if news else "нет"))
+            for n, k in enumerate(order, 1):
+                parts.append("СИГНАЛ " + str(n) + ":\n" + per[k][1]["claude_ctx"])
+            text, err = call_claude_opus(SCORE_PACK_SYSTEM, "\n\n".join(parts), max_tokens=SCORE_CLAUDE_MAX_TOKENS)
+            if not text:
+                print("pack claude error:", err)
+            else:
+                for line in text.splitlines():
+                    ln = line.strip()
+                    if ln.upper().startswith("ОБЩЕЕ"):
+                        head.append("&#129302; " + html_escape(ln.split(":", 1)[-1].strip()))
+                        continue
+                    m = re.match(r"^(\d+)\s*[:.)]\s*(.+)$", ln)
+                    if m and 1 <= int(m.group(1)) <= len(order):
+                        k = order[int(m.group(1)) - 1]
+                        body = m.group(2).strip()
+                        up = body.upper()
+                        icon = ("&#9989;" if up.startswith("ВХОД") else "&#9203;" if up.startswith("ЖДАТЬ")
+                                else "&#10060;" if up.startswith("ПРОПУСТ") else "&#129302;")
+                        verdict = "ВХОДИТЬ" if up.startswith("ВХОД") else "ЖДАТЬ" if up.startswith("ЖДАТЬ") else \
+                            "ПРОПУСТИТЬ" if up.startswith("ПРОПУСТ") else None
+                        txt, data = per[k]
+                        data["verdict"] = verdict
+                        per[k] = (txt + icon + " " + html_escape(body) + "\n", data)
+        except Exception as e:
+            print("pack claude exception:", e)
+    return {"head": head, "per": per}
+
+
+def fit_telegram(text, limit=4000):
+    """Пакет — одно сообщение: если длинно, убираем второстепенные строки, но не режем на части."""
+    if len(text) <= limit:
+        return text
+    out = []
+    for ln in text.split("\n"):
+        if ln.startswith("&#127919;") or ln.startswith("ТФ ") or "&#128721;" in ln and "&#127919;" in ln:
+            continue
+        out.append(ln)
+    text = "\n".join(out)
+    if len(text) <= limit:
+        return text
+    out = [ln for ln in text.split("\n") if not ln.startswith("&#9888; вдогонку")]
+    text = "\n".join(out)
+    return text if len(text) <= limit else text[:limit - 20] + "\n…"
 
 
 def log_signal_score(ticker, sig, tf, price, data):
@@ -5668,23 +5814,6 @@ def signal_score_loop():
         time.sleep(3600)
 
 
-def analyze_signals_parallel(signals, thread_id=None):
-    """Анализ всех сигналов Strike пакета параллельно (Claude отвечает до ~30 с на сигнал)."""
-    out = {}
-    jobs = {}
-    with ThreadPoolExecutor(max_workers=6) as ex:
-        for k, s in enumerate(signals):
-            if signal_src(s) == "ST" and not is_market_ticker(s.get("ticker", "")):
-                jobs[k] = ex.submit(analyze_strike_signal, s.get("ticker", ""), s.get("signal", ""),
-                                    str(s.get("tf", "60")), thread_id, True)
-        for k, fut in jobs.items():
-            try:
-                out[k] = fut.result(timeout=150)
-            except Exception as e:
-                print("analyze_strike_signal error:", e)
-    return out
-
-
 @app.route("/test_score")
 def test_score():
     """Модель оценки сигналов и отчёт бэктеста. ?run=1 — пересчитать сейчас (в фоне, 5–15 минут).
@@ -5694,10 +5823,12 @@ def test_score():
         threading.Thread(target=calibrate_signal_score, daemon=True).start()
         body["калибровка"] = "запущена, обновите страницу без ?run=1 через 10–15 минут"
     if request.args.get("ticker"):
-        txt, data = analyze_strike_signal(request.args.get("ticker"), request.args.get("signal", "LONG").upper(),
-                                          request.args.get("tf", "15"))
-        body["пробный анализ"] = txt
-        body["данные"] = data
+        tick = request.args.get("ticker").split(",")
+        sigs = [{"src": "ST", "ticker": t.strip(), "signal": request.args.get("signal", "LONG").upper(),
+                 "tf": request.args.get("tf", "15")} for t in tick]
+        res = analyze_pack(sigs)
+        body["пробный анализ"] = "\n".join(res["head"]) + "\n" + "\n".join(
+            sigs[k]["ticker"] + ":\n" + v[0] for k, v in sorted(res["per"].items()))
     if request.args.get("live") == "1":
         body["живые сигналы"] = live_score_stats()
     m = load_score_models()
@@ -5709,8 +5840,11 @@ def test_score():
 
 signal_score_thread = threading.Thread(target=signal_score_loop, daemon=True)
 signal_score_thread.start()
-plan_watch_thread = threading.Thread(target=plan_watch_loop, daemon=True)
-plan_watch_thread.start()
+# Слежение за планами (отдельные сообщения по каждой монете) выключено по просьбе Дениса 15.12.2026
+STRUCT_WATCH_ENABLED = False
+if STRUCT_WATCH_ENABLED:
+    plan_watch_thread = threading.Thread(target=plan_watch_loop, daemon=True)
+    plan_watch_thread.start()
 
 
 if __name__ == "__main__":
