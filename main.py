@@ -2836,13 +2836,18 @@ def _slot_log():
     d = load_json_file(SLOTS_FILE, {})
     return d if isinstance(d, dict) else {}
 
+_slot_sent_mem = set()      # отправленное этим процессом: страховка, если запись на диск не удалась
+
 def _slot_done(key):
-    return key in _slot_log()
+    return key in _slot_sent_mem or key in _slot_log()
 
 def _slot_mark(key):
+    _slot_sent_mem.add(key)
     d = _slot_log()
     d[key] = datetime.now(timezone.utc).isoformat(timespec="seconds")
-    for k in sorted(d.keys())[:-40]:        # храним последние 40 записей
+    # Храним последние 40 записей ПО ВРЕМЕНИ отправки. По имени ключа сортировать нельзя:
+    # "premarket-..." всегда позже "2026-...", и свежие слоты BTC удалялись сразу после записи.
+    for k in sorted(d, key=lambda x: str(d[x]))[:-40]:
         d.pop(k, None)
     save_json_file(SLOTS_FILE, d)
 
