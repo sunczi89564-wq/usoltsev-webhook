@@ -109,10 +109,10 @@ THREAD_TO_TF = {
     THREAD_12H: "720",
     THREAD_1D:  "D",
 }
-TF_LABEL = {"30": "30м", "60": "1ч", "120": "2ч", "240": "4ч", "720": "12ч", "D": "1д", "15": "15м",
+TF_LABEL = {"30": "30м", "60": "1ч", "120": "2ч", "240": "4ч", "720": "12ч", "D": "1д", "5": "5м", "15": "15м",
             "CF": "совпадение 1ч", "CF15": "совпадение 15м", "CF240": "совпадение 4ч", "CF720": "совпадение 12ч",
             "SV15": "связка 15м", "SV60": "связка 1ч", "SV240": "связка 4ч", "SV720": "связка 12ч",
-            "ST15": "Strike 15м", "ST60": "Strike 1ч", "ST720": "Strike 12ч"}
+            "ST5": "Strike 5м", "ST15": "Strike 15м", "ST60": "Strike 1ч", "ST720": "Strike 12ч"}
 
 # ═══════════════════════════════════════════════
 # СИГНАЛЬНЫЕ ТЕМЫ UT BOT (30м / 1ч / 2ч / 4ч)
@@ -890,7 +890,8 @@ def process_buffer():
             tid = TF_TO_THREAD.get("SV" + s_tf)
         # Сигналы Strike — в тему "ST" + ТФ (нет темы -> General)
         if signal_src(s) == "ST" and not is_market_ticker(s_ticker):
-            tid = TF_TO_THREAD.get("ST" + s_tf)
+            # 25.12.2026: у 5м своей темы нет — сигналы идут в тему "Strike 15 мин"
+            tid = TF_TO_THREAD.get("ST15" if s_tf == "5" else "ST" + s_tf)
         # Крипто-сигнал не из PUBLISH_SRC: только в журнал, без сообщения в чат
         if not is_market_ticker(s_ticker) and signal_src(s) not in PUBLISH_SRC:
             try:
